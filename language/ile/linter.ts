@@ -1280,6 +1280,12 @@ export default class Linter {
     									});
 
     								} else if (rules.StringLiteralDupe && !isEmbeddedSQL && statement[0].type !== `declare`) {
+    									// The tokenizer can split an escaped apostrophe into two empty-looking tokens.
+    									if (part.value === `''` && data.content[part.range.start - 1] !== `'` &&
+    										data.content[part.range.end] !== `'`) {
+    										break;
+    									}
+
     									let foundBefore = stringLiterals.find(literal => literal.value === part.value);
 
     									// If it does not exist on our list, we can add it
