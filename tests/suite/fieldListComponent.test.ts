@@ -17,16 +17,19 @@ function mockConnection(options: { programText?: string; routine?: string; longC
     } as any;
 }
 
+const CURRENT = `${FieldListChecker.VERSION} - current`;
+const OLDER = `${FieldListChecker.VERSION - 1} - older`;
+
 describe('FIELD_LIST component contract', () => {
     test('exposes a component identity with a verifiable signature', () => {
         const id = fieldListChecker.getIdentification();
 
         expect(id).toMatchObject({
             name: 'field-list-udtf',
-            version: 2,
+            version: FieldListChecker.VERSION,
             signature: FieldListChecker.SIGNATURE
         });
-        expect(FieldListChecker.SIGNATURE).toBe('FIELD_LIST:2');
+        expect(FieldListChecker.SIGNATURE).toBe('FIELD_LIST:3');
     });
 
     test('embeds RPGLE source so no C/C++ compiler is required', () => {
@@ -46,9 +49,9 @@ describe('FIELD_LIST component contract', () => {
 
     test('reports Installed with the component signature when everything matches', async () => {
         const state = await fieldListChecker.getRemoteState(mockConnection({
-            programText: '2 - program',
+            programText: CURRENT,
             routine: 'QTEMP/FIELD_LIST',
-            longComment: '2 - installed'
+            longComment: CURRENT
         }));
 
         expect(state.status).toBe('Installed');
@@ -57,38 +60,38 @@ describe('FIELD_LIST component contract', () => {
 
     test('reports NeedsUpdate when the remote function version is older', async () => {
         const older = await fieldListChecker.getRemoteState(mockConnection({
-            programText: '2 - program',
+            programText: CURRENT,
             routine: 'QTEMP/FIELD_LIST',
-            longComment: '1 - c++ build'
+            longComment: OLDER
         }));
         expect(older.status).toBe('NeedsUpdate');
     });
 
     test('reports NeedsUpdate when the remote program version is older', async () => {
         const older = await fieldListChecker.getRemoteState(mockConnection({
-            programText: '1 - c++ build',
+            programText: OLDER,
             routine: 'QTEMP/FIELD_LIST',
-            longComment: '2 - installed'
+            longComment: CURRENT
         }));
         expect(older.status).toBe('NeedsUpdate');
     });
 
     test('reports NotInstalled when the routine is missing', async () => {
-        const missing = await fieldListChecker.getRemoteState(mockConnection({ programText: '2 - program' }));
+        const missing = await fieldListChecker.getRemoteState(mockConnection({ programText: CURRENT }));
         expect(missing.status).toBe('NotInstalled');
     });
 
     test('reports NotInstalled when the program is missing but the function exists', async () => {
         const missing = await fieldListChecker.getRemoteState(mockConnection({
             routine: 'QTEMP/FIELD_LIST',
-            longComment: '2 - installed'
+            longComment: CURRENT
         }));
         expect(missing.status).toBe('NotInstalled');
     });
 
     test('reports NeedsUpdate when FIELD_LIST points to a different program', async () => {
         const mismatched = await fieldListChecker.getRemoteState(mockConnection({
-            programText: '2 - program',
+            programText: CURRENT,
             routine: 'QTEMP/OTHER'
         }));
 

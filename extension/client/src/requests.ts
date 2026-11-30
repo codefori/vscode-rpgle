@@ -16,6 +16,14 @@ const tableObjectCache = new Map<string, TableCacheEntry>();
 const tableObjectInFlight = new Map<string, Promise<any[]>>();
 let tableCacheGeneration = 0;
 
+let resolveFieldListStartup: () => void = () => { };
+const fieldListStartup = new Promise<void>(resolve => { resolveFieldListStartup = resolve; });
+
+/** UDTF lookups wait on this so they don't fall back to DSPFFD while FIELD_LIST is still being checked or installed. */
+export function markFieldListStartupDone() {
+	resolveFieldListStartup();
+}
+
 function parseTableName(table: string): { schema: string; file: string } {
 	const parts = table.trim().toUpperCase().split(`/`).filter(Boolean);
 	return {
@@ -224,7 +232,6 @@ export function buildRequestHandlers(client: LanguageClient) {
 			if (instance) {
 				const connection = instance.getConnection();
 				if (connection) {
-					const content = connection.getContent();
 					const parts = parseTableName(table);
 
 					const rpgleConfig = workspace.getConfiguration('vscode-rpgle');
@@ -246,7 +253,12 @@ export function buildRequestHandlers(client: LanguageClient) {
 							return undefined;
 						}
 
-						return content.getTable('QTEMP', randomFile, randomFile, true);
+						// getTable() is missing from newer Code for IBM i builds, so read the outfile with SQL.
+						try {
+							return await connection.runSQL(`select * from QTEMP.${randomFile}`) as any[];
+						} finally {
+							await connection.runCommand({ environment: `ile`, command: `QSYS/DLTF FILE(${fullPath})` });
+						}
 					};
 
 					try {
@@ -255,8 +267,12 @@ export function buildRequestHandlers(client: LanguageClient) {
 
 						if (fieldDefMethod === 'UDTF') {
 							try {
+								await fieldListStartup;
 								const installed = await connection.getComponentManager().get(fieldListChecker.id);
-								if (!installed) throw new Error('FIELD_LIST is not installed.');
+								if (!installed) {
+									const state = connection.getComponentManager().getComponentStates().find(s => s.id.name === fieldListChecker.id)?.state.status ?? 'not registered';
+									throw new Error(`FIELD_LIST is not installed (component state: ${state}).`);
+								}
 
 								const library = connection.getConfig().tempLibrary?.trim().toUpperCase();
 								if (!library) throw new Error('No temporary library configured.');

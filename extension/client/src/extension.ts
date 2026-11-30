@@ -20,7 +20,7 @@ import {
 } from 'vscode-languageclient/node';
 
 import { projectFilesGlob } from './configuration';
-import { clearTableCache, buildRequestHandlers } from './requests';
+import { clearTableCache, buildRequestHandlers, markFieldListStartupDone } from './requests';
 import { getServerImplementationProvider, getServerSymbolProvider } from './language/serverReferences';
 import { checkAndWait, loadBase } from './base';
 import { registerCommands } from './commands';
@@ -110,7 +110,11 @@ export function activate(context: ExtensionContext) {
 		const base = loadBase();
 
 		if (base) {
-			await ensureFieldListComponent(context, base);
+			try {
+				await ensureFieldListComponent(context, base);
+			} finally {
+				markFieldListStartupDone();
+			}
 
 			context.subscriptions.push(
 				workspace.onDidChangeConfiguration(event => {
@@ -120,6 +124,7 @@ export function activate(context: ExtensionContext) {
 				})
 			);
 		} else {
+			markFieldListStartupDone();
 			logInfo(`[vscode-rpgle] Code for IBM i unavailable, FIELD_LIST not registered`);
 		}
 

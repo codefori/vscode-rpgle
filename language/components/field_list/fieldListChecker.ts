@@ -87,8 +87,8 @@ export class FieldListChecker implements IBMiComponent {
     /** Program object name — must match EXTERNAL NAME in the SQL DDL. */
     readonly PGM_NAME = 'FIELD_LIST';
     readonly UDTF_SPECIFIC = 'FIELD_LIST';
-    /** Version 2 = RPG IV rewrite (version 1 was the C++ implementation). */
-    static readonly VERSION = 2;
+    /** 1 = C++ implementation, 2 = RPG IV rewrite, 3 = notices and snd-msg removed from the sources. */
+    static readonly VERSION = 3;
     static readonly SIGNATURE = `FIELD_LIST:${FieldListChecker.VERSION}`;
     readonly currentVersion = FieldListChecker.VERSION;
 
@@ -193,17 +193,20 @@ export class FieldListChecker implements IBMiComponent {
     }
 
     /**
-     * Compiles the uploaded RPGLE source with CRTBNDRPG. Stream files written
-     * from VS Code are tagged CCSID 1208/819, which the ILE RPG compiler may
-     * reject depending on PTF level, so on failure the source is converted to
-     * the job CCSID (or CCSID 37 as a last resort) and recompiled.
+     * Compiles the uploaded RPGLE source with CRTBNDRPG. The upload is UTF-8 but
+     * arrives untagged, and compilers without the TGTCCSID PTF mishandle stream
+     * file CCSIDs. So the source is first copied into a QTEMP source member with
+     * an explicit CCSID 1208 conversion, which needs no stream file support. If
+     * that fails, EBCDIC copies of the stream file (job CCSID, then 37) are compiled.
      */
     private async compileRpgle(connection: IBMi, library: string, sourcePath: string): Promise<CompileResult> {
-        const compileFromStream = async (path: string, useTargetCcsid: boolean): Promise<{ code: number; stderr: string; stdout: string }> => {
-            const tgtCcsidParm = useTargetCcsid ? ' TGTCCSID(*JOB)' : '';
-            const cmd = `CRTBNDRPG PGM(${library}/${this.PGM_NAME}) SRCSTMF('${path}')${tgtCcsidParm} TEXT('${this.currentVersion} - FIELD_LIST file field definitions') OPTION(*SRCSTMT) DBGVIEW(*NONE) TGTRLS(*CURRENT)`;
+        const compile = async (sourceParms: string): Promise<{ code: number; stderr: string; stdout: string }> => {
+            const cmd = `CRTBNDRPG PGM(${library}/${this.PGM_NAME}) ${sourceParms} TEXT('${this.currentVersion} - FIELD_LIST file field definitions') OPTION(*SRCSTMT) DBGVIEW(*NONE) TGTRLS(*CURRENT)`;
             logInfo(`[vscode-rpgle] FIELD_LIST.update() — compile command: ${cmd}`);
             const result = await connection.runCommand({ command: cmd });
+            if (result.code !== 0) {
+                logError(`[vscode-rpgle] CRTBNDRPG attempt failed (code=${result.code}) for ${sourceParms}: ${result.stderr || result.stdout}`);
+            }
             return {
                 code: result.code,
                 stderr: result.stderr,
@@ -211,8 +214,28 @@ export class FieldListChecker implements IBMiComponent {
             };
         };
 
-        let compileResult = await compileFromStream(sourcePath, true);
+        const tagResult = await connection.runCommand({
+            command: `CHGATR OBJ('${sourcePath}') ATR(*CCSID) VALUE(1208)`
+        });
+        if (tagResult.code !== 0) {
+            logError(`[vscode-rpgle] FIELD_LIST.update() — CHGATR CCSID(1208) failed: ${tagResult.stderr}`);
+        }
+
+        let compileResult = { code: -1, stderr: '', stdout: '' };
         const conversionErrors: string[] = [];
+
+        const srcFile = 'QFLDSRC';
+        // Fails harmlessly when the file already exists from an earlier attempt.
+        await connection.runCommand({ command: `CRTSRCPF FILE(QTEMP/${srcFile}) RCDLEN(112) MBR(${this.PGM_NAME})` });
+        const memberCopy = await connection.runCommand({
+            command: `CPYFRMSTMF FROMSTMF('${sourcePath}') TOMBR('/QSYS.LIB/QTEMP.LIB/${srcFile}.FILE/${this.PGM_NAME}.MBR') MBROPT(*REPLACE) STMFCCSID(1208) DBFCCSID(*FILE)`
+        });
+        if (memberCopy.code === 0) {
+            compileResult = await compile(`SRCFILE(QTEMP/${srcFile}) SRCMBR(${this.PGM_NAME})`);
+        } else {
+            logError(`[vscode-rpgle] FIELD_LIST.update() — CPYFRMSTMF to source member failed: ${memberCopy.stderr}`);
+            conversionErrors.push(`CPYFRMSTMF: ${memberCopy.stderr}`);
+        }
 
         for (const ccsid of ['*JOBCCSID', '37']) {
             if (compileResult.code === 0) break;
@@ -223,7 +246,7 @@ export class FieldListChecker implements IBMiComponent {
             });
 
             if (conversion.code === 0) {
-                compileResult = await compileFromStream(convertedPath, false);
+                compileResult = await compile(`SRCSTMF('${convertedPath}')`);
             } else {
                 conversionErrors.push(`${ccsid}: ${conversion.stderr}`);
             }
