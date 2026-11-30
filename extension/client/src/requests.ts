@@ -243,13 +243,12 @@ export function buildRequestHandlers(client: LanguageClient) {
 						const randomFile = `R${parts.file.substring(0, 3)}${dateStr}`.substring(0, 10);
 						const fullPath = `QTEMP/${randomFile}`;
 
-						const outfileRes: any = await connection.runCommand({
-							environment: `ile`,
-							command: `QSYS/DSPFFD FILE(${parts.schema}/${parts.file}) OUTPUT(*OUTFILE) OUTFILE(${fullPath})`
-						});
-						const resultCode = outfileRes.code || 0;
+						const outfileRes = await connection.runCL(
+							`QSYS/DSPFFD FILE(${parts.schema}/${parts.file}) OUTPUT(*OUTFILE) OUTFILE(${fullPath})`,
+							true
+						);
 
-						if (resultCode !== 0) {
+						if (!outfileRes.success) {
 							return undefined;
 						}
 
@@ -257,7 +256,7 @@ export function buildRequestHandlers(client: LanguageClient) {
 						try {
 							return await connection.runSQL(`select * from QTEMP.${randomFile}`) as any[];
 						} finally {
-							await connection.runCommand({ environment: `ile`, command: `QSYS/DLTF FILE(${fullPath})` });
+							await connection.runCL(`QSYS/DLTF FILE(${fullPath})`, true);
 						}
 					};
 
