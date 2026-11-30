@@ -7,6 +7,7 @@
  * - Converting field data to vscode-rpgle's internal field format
  */
 
+import type IBMi from '@halcyontech/vscode-ibmi-types/api/IBMi';
 
 export interface FieldListRow {
     LIBRARY_NAME: string;
@@ -108,7 +109,7 @@ SELECT *
  * @returns Array of FIELD_LIST rows
  */
 export async function queryFieldList(
-    connection: any,
+    connection: IBMi,
     library: string,
     fileName: string,
     rcdfmt: string,
@@ -116,7 +117,7 @@ export async function queryFieldList(
 ): Promise<FieldListRow[]> {
     const sql = buildFieldListQuery(library, fileName, rcdfmt, udtfLibrary);
 
-    return await connection.runSQL(sql) as FieldListRow[];
+    return await connection.runSQL(sql) as unknown as FieldListRow[];
 }
 /**
  * Converts FIELD_LIST UDTF results to DSPFFD outfile-like format.

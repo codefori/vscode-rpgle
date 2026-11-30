@@ -13,13 +13,12 @@
  *   6. Create/replace the UDTF (RUNSQLSTM)
  *
  * The installed version is stored as the leading integer of LONG_COMMENT in
- * QSYS2.SYSROUTINES. getIdentification() also exposes a sha256 content
- * signature over the RPGLE source and the library-normalized SQL so the
- * component manager can detect content drift independently of the version.
+ * QSYS2.SYSROUTINES (function) and of the program text. Like ObjAttr in
+ * Code for IBM i, the remote signature is `FIELD_LIST:<version>`, reported only
+ * when both objects exist, are current, and the function points at the program.
  */
 
-import { workspace } from 'vscode';
-import IBMi from '@halcyontech/vscode-ibmi-types/IBMi';
+import IBMi from '@halcyontech/vscode-ibmi-types/api/IBMi';
 import { ComponentIdentification, ComponentState, IBMiComponent, SecureComponentState } from '@halcyontech/vscode-ibmi-types/api/components/component';
 
 import { getFieldListRPGLESrc } from './fieldListRpgleSource';
@@ -56,6 +55,18 @@ function parseLeadingVersion(longComment: unknown): number {
 }
 
 /**
+ * Retrieves the version stored in the FIELD_LIST program text.
+ * Returns undefined if the program does not exist, -1 if it has no version.
+ */
+async function getProgramVersion(connection: IBMi, library: string, program: string): Promise<number | undefined> {
+    const sql = `SELECT CAST(OBJTEXT AS VARCHAR(50)) AS OBJTEXT \
+FROM TABLE(QSYS2.OBJECT_STATISTICS('${library}', '*PGM', '${program}')) \
+FETCH FIRST ROW ONLY`;
+    const [row] = await connection.runSQL(sql);
+    return row ? parseLeadingVersion(row.OBJTEXT) : undefined;
+}
+
+/**
  * Retrieves the installed version of FIELD_LIST from QSYS2.SYSROUTINES.
  * Returns -1 if not found (will trigger install on first use).
  */
@@ -77,7 +88,9 @@ export class FieldListChecker implements IBMiComponent {
     readonly PGM_NAME = 'FIELD_LIST';
     readonly UDTF_SPECIFIC = 'FIELD_LIST';
     /** Version 2 = RPG IV rewrite (version 1 was the C++ implementation). */
-    readonly currentVersion = 2;
+    static readonly VERSION = 2;
+    static readonly SIGNATURE = `FIELD_LIST:${FieldListChecker.VERSION}`;
+    readonly currentVersion = FieldListChecker.VERSION;
 
     getSourceSrc(): string {
         return getFieldListRPGLESrc();
@@ -91,32 +104,31 @@ export class FieldListChecker implements IBMiComponent {
         return {
             name: this.id,
             version: this.currentVersion,
-            signature: '',
+            signature: FieldListChecker.SIGNATURE,
         };
     }
 
     async getRemoteState(connection: IBMi, _installDirectory?: string): Promise<SecureComponentState> {
-        if (workspace.getConfiguration('vscode-rpgle').get<string>('fieldMetadataProvider', 'CL') !== 'UDTF') {
-            return { status: 'Installed' };
-        }
-
-        const library = getUDTFLibrary(connection);
-        logInfo(`[vscode-rpgle] FIELD_LIST.getRemoteState() — library=${library}`);
-
         try {
-            const remoteSignature = await connection.getContent().getSQLRoutineSignature(library, this.UDTF_SPECIFIC, 'FUNCTION');
-            if (!remoteSignature) {
-                return { status: 'NotInstalled' };
+            const library = getUDTFLibrary(connection);
+            logInfo(`[vscode-rpgle] FIELD_LIST.getRemoteState() — library=${library}`);
+
+            const programVersion = await getProgramVersion(connection, library, this.PGM_NAME);
+            if (programVersion === undefined) {
+                return { status: 'NotInstalled', remoteSignature: '' };
             }
 
-            if (remoteSignature.toUpperCase() !== `${library}/${this.PGM_NAME}`) {
-                return { status: 'NeedsUpdate', remoteSignature };
+            const routineSignature = await connection.getContent().getSQLRoutineSignature(library, this.UDTF_SPECIFIC, 'FUNCTION');
+            if (!routineSignature) {
+                return { status: 'NotInstalled', remoteSignature: '' };
             }
 
-            const version = await getFieldListVersion(connection, library);
-            const status: ComponentState = version >= this.currentVersion ? 'Installed' : 'NeedsUpdate';
-            logInfo(`[vscode-rpgle] FIELD_LIST.getRemoteState() — version=${version}, status=${status}, remoteSignature=${remoteSignature}`);
-            return { status, remoteSignature };
+            const signatureMatches = routineSignature.toUpperCase() === `${library}/${this.PGM_NAME}`;
+            const functionVersion = signatureMatches ? await getFieldListVersion(connection, library) : -1;
+            const current = programVersion >= this.currentVersion && functionVersion >= this.currentVersion;
+            const status: ComponentState = current && signatureMatches ? 'Installed' : 'NeedsUpdate';
+            logInfo(`[vscode-rpgle] FIELD_LIST.getRemoteState() — program=${programVersion}, function=${functionVersion}, status=${status}`);
+            return { status, remoteSignature: signatureMatches ? FieldListChecker.SIGNATURE : routineSignature };
         } catch (e) {
             logError(`[vscode-rpgle] FIELD_LIST.getRemoteState() — remote check failed:`, e);
             return { status: 'Error' };
@@ -189,7 +201,7 @@ export class FieldListChecker implements IBMiComponent {
     private async compileRpgle(connection: IBMi, library: string, sourcePath: string): Promise<CompileResult> {
         const compileFromStream = async (path: string, useTargetCcsid: boolean): Promise<{ code: number; stderr: string; stdout: string }> => {
             const tgtCcsidParm = useTargetCcsid ? ' TGTCCSID(*JOB)' : '';
-            const cmd = `CRTBNDRPG PGM(${library}/${this.PGM_NAME}) SRCSTMF('${path}')${tgtCcsidParm} OPTION(*SRCSTMT) DBGVIEW(*NONE) TGTRLS(*CURRENT)`;
+            const cmd = `CRTBNDRPG PGM(${library}/${this.PGM_NAME}) SRCSTMF('${path}')${tgtCcsidParm} TEXT('${this.currentVersion} - FIELD_LIST file field definitions') OPTION(*SRCSTMT) DBGVIEW(*NONE) TGTRLS(*CURRENT)`;
             logInfo(`[vscode-rpgle] FIELD_LIST.update() — compile command: ${cmd}`);
             const result = await connection.runCommand({ command: cmd });
             return {

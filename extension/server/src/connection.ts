@@ -266,7 +266,7 @@ export function handleClientRequests() {
 		parser.clearTableCache();
 	});
 
-	connection.onRequest(`getCache`, (uri: string) => {
+	connection.onRequest(`getCache`, (uri: string): any | undefined => {
 		const doc = parser.getParsedCache(uri);
 		if (!doc) return undefined;
 		return {

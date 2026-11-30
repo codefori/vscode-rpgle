@@ -5,6 +5,7 @@
 
 import * as path from 'path';
 import { workspace, ExtensionContext } from 'vscode';
+import { CodeForIBMi } from '@halcyontech/vscode-ibmi-types';
 
 import * as Linter from "./linter";
 import * as columnAssist from "./language/columnAssist";
@@ -25,9 +26,35 @@ import { checkAndWait, loadBase } from './base';
 import { registerCommands } from './commands';
 import { setLanguageSettings } from './language/config';
 import { fieldListChecker } from '../../../language/components/field_list';
-import { initRpgleOutput, logInfo } from '../../../language/components/logger';
+import { initRpgleOutput, logError, logInfo } from '../../../language/components/logger';
 
 let client: LanguageClient;
+let fieldListRegistered = false;
+
+/**
+ * FIELD_LIST is only registered (and so installed) when the UDTF provider is selected.
+ */
+async function ensureFieldListComponent(context: ExtensionContext, base: CodeForIBMi) {
+	if (workspace.getConfiguration('vscode-rpgle').get<string>('fieldMetadataProvider', 'CL') !== 'UDTF') {
+		return;
+	}
+
+	if (!fieldListRegistered) {
+		logInfo(`[vscode-rpgle] Registering FIELD_LIST component checker`);
+		base.componentRegistry.registerComponent(context, fieldListChecker);
+		fieldListRegistered = true;
+	}
+
+	// Components registered while connected are not started until the next connection.
+	const connection = base.instance?.getConnection();
+	if (connection) {
+		try {
+			await connection.getComponentManager().startupComponent(fieldListChecker);
+		} catch (error) {
+			logError(`[vscode-rpgle] FIELD_LIST component startup failed`, error);
+		}
+	}
+}
 
 export function activate(context: ExtensionContext) {
 	initRpgleOutput(context);
@@ -82,11 +109,18 @@ export function activate(context: ExtensionContext) {
 		const instance = await checkAndWait();
 		const base = loadBase();
 
-		if (base?.componentRegistry) {
-			logInfo(`[vscode-rpgle] Registering FIELD_LIST component checker`);
-			base.componentRegistry.registerComponent(context, fieldListChecker);
+		if (base) {
+			await ensureFieldListComponent(context, base);
+
+			context.subscriptions.push(
+				workspace.onDidChangeConfiguration(event => {
+					if (event.affectsConfiguration('vscode-rpgle.fieldMetadataProvider')) {
+						ensureFieldListComponent(context, base);
+					}
+				})
+			);
 		} else {
-			logInfo(`[vscode-rpgle] FIELD_LIST componentRegistry unavailable`);
+			logInfo(`[vscode-rpgle] Code for IBM i unavailable, FIELD_LIST not registered`);
 		}
 
 		// We need to clear table caches when the connection changes

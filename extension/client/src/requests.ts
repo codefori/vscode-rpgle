@@ -2,6 +2,7 @@ import path = require('path');
 import { Uri, workspace } from 'vscode';
 import { LanguageClient } from 'vscode-languageclient/node';
 import { getInstance } from './base';
+import { fieldListChecker } from '../../../language/components/field_list';
 import { IBMiMember } from '@halcyontech/vscode-ibmi-types';
 import { queryFieldList, convertFieldListToDspffdFormat } from '../../../language/components/fieldListQuery';
 import { logError, logInfo, logWarn } from '../../../language/components/logger';
@@ -228,10 +229,6 @@ export function buildRequestHandlers(client: LanguageClient) {
 
 					const rpgleConfig = workspace.getConfiguration('vscode-rpgle');
 					const fieldDefMethod = rpgleConfig.get<string>('fieldMetadataProvider', 'CL');
-					const fieldListLibrary = connection.getConfig().tempLibrary?.trim().toUpperCase();
-					if (!fieldListLibrary) {
-						throw new Error('FIELD_LIST requires Code for IBM i to configure a temporary library.');
-					}
 					logTableMetadataLifecycle(cacheKey, 'start', { table, provider: fieldDefMethod, startedAt });
 
 					const fetchViaDspffd = async () => {
@@ -257,24 +254,30 @@ export function buildRequestHandlers(client: LanguageClient) {
 						let source: 'UDTF' | 'DSPFFD' = 'DSPFFD';
 
 						if (fieldDefMethod === 'UDTF') {
-							source = 'UDTF';
-							const fieldListRows = await queryFieldList(
-								connection,
-								parts.schema,
-								parts.file,
-								'*ALL',
-								fieldListLibrary
-							);
-							data = convertFieldListToDspffdFormat(fieldListRows);
-							if (data.length === 0) {
-								logInfo(`[vscode-rpgle] FIELD_LIST returned 0 rows for ${cacheKey};`);
+							try {
+								const installed = await connection.getComponentManager().get(fieldListChecker.id);
+								if (!installed) throw new Error('FIELD_LIST is not installed.');
+
+								const library = connection.getConfig().tempLibrary?.trim().toUpperCase();
+								if (!library) throw new Error('No temporary library configured.');
+
+								const fieldListRows = await queryFieldList(connection, parts.schema, parts.file, '*ALL', library);
+								data = convertFieldListToDspffdFormat(fieldListRows);
+								source = 'UDTF';
+								if (data.length === 0) {
+									logInfo(`[vscode-rpgle] FIELD_LIST returned 0 rows for ${cacheKey} (not found or not in the library list).`);
+								}
+							} catch (error) {
+								logWarn(`FIELD_LIST failed for ${cacheKey}, using DSPFFD instead: ${error}`);
 							}
-						} else {
+						}
+
+						if (!data) {
 							data = await fetchViaDspffd();
 						}
 
 						if (data) {
-							if (cacheGeneration === tableCacheGeneration) {
+							if (cacheGeneration === tableCacheGeneration && data.length > 0) {
 								tableObjectCache.set(cacheKey, {
 									fetchedAt: Date.now(),
 									source,
@@ -287,9 +290,6 @@ export function buildRequestHandlers(client: LanguageClient) {
 						}
 					} catch (error) {
 						logTableMetadataLifecycle(cacheKey, 'error', { table, provider: fieldDefMethod, startedAt, completedAt: Date.now(), error });
-						if (fieldDefMethod === 'UDTF') {
-							logWarn(`Failed to get field definitions using UDTF FIELD_LIST for ${cacheKey}.`);
-						}
 					}
 				}
 			}
