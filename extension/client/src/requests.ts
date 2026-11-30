@@ -241,7 +241,7 @@ export function buildRequestHandlers(client: LanguageClient) {
 
 						const outfileRes: any = await connection.runCommand({
 							environment: `ile`,
-							command: `QSYS/DSPFFD FILE(${parts.schema}/${parts.table}) OUTPUT(*OUTFILE) OUTFILE(${fullPath})`
+							command: `QSYS/DSPFFD FILE(${parts.schema}/${parts.file}) OUTPUT(*OUTFILE) OUTFILE(${fullPath})`
 						});
 						const resultCode = outfileRes.code || 0;
 
@@ -261,7 +261,7 @@ export function buildRequestHandlers(client: LanguageClient) {
 							const fieldListRows = await queryFieldList(
 								connection,
 								parts.schema,
-								parts.table,
+								parts.file,
 								'*ALL',
 								fieldListLibrary
 							);

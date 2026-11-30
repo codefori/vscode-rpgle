@@ -8,9 +8,6 @@
 export function getFieldListRPGLESrc(): string {
     return String.raw`**free
 
-// SPDX-License-Identifier: Apache-2.0
-// Copyright (c) 2026 by R. Cozzi, Jr.
-
 ctl-opt   main(main) OPTION(*SRCSTMT);
 
 /if defined(*CRTBNDRPG)
@@ -29,7 +26,6 @@ dcl-c SQL_CLOSE 1;
 // Global joblog flag controlled by the LOG parameter (set during SQL_OPEN).
 dcl-s g_logToJoblog ind inz(*off);
 
-
 dcl-s tinyInt  int(3);
 dcl-s smallInt int(5);
 dcl-s SQLSMALLINT int(5);
@@ -41,12 +37,39 @@ dcl-s BIGINT      int(20);
 
 dcl-ds QUSEC_t qualified template;
     bytes_Provided int(10) inz(%size(QUSEC_t));
+    size           int(10) overlay(bytes_Provided);
     bytes_Returned int(10) inz;
+    rtnLen         int(10) overlay(bytes_Returned);
     msgID     char(7) inz;
     reserved1 char(1) inz(X'00');
     msgData   char(1024) inz;
 end-ds;
 
+    dcl-ds qualObj_t Qualified Template;
+         Object char(10);
+         Library char(10);
+         File char(10) overlay(object);
+         Name char(10) overlay(object);
+         Objname char(10) overlay(object);
+         Filename char(10) overlay(object);
+         Lib char(10) overlay(library);
+         Libname char(10) overlay(library);
+    end-ds qualObj_t;
+    dcl-C TO_UPPER Const(0);
+    dcl-C TO_LOWER Const(1);
+    dcl-ds frcb_t Qualified Template inz;
+        Regtype int(10) inz(1);
+        Ccsid int(10) inz(0);
+        Cvtto int(10) inz(TO_UPPER);
+        Reserved char(10) Inz(*ALLX'00');
+    end-ds;
+    dcl-pr QlgConvertCase extproc('QlgConvertCase');
+        Frcb likeDS(frcb_T) Const;
+        Intext char(65535) CONST OPTIONS(*VARSIZE);
+        Outtext char(65535) OPTIONS(*VARSIZE);
+        Inlen int(10) CONST;
+        Apierror likeDS(QUSEC_T) OPTIONS(*VARSIZE);
+    end-pr;
 
          // Delete Object API
 dcl-pr QLIDLTO extpgm('QLIDLTO');
@@ -164,7 +187,7 @@ dcl-ds Qwc_JOBI0400_t qualified template;
     Default_Coded_Char_Set_Id int(10);
 end-ds;
 
-            // Converted from: <QSYSINC/H/QUSGEN>
+       // Converted from: <QSYSINC/H/QUSGEN>
 dcl-ds Qus_Generic_Header_0100_T  Qualified Inz TEMPLATE;
     User_Area CHAR(64);
     Size_Generic_Header INT(10);
@@ -335,7 +358,7 @@ dcl-ds scratch_t qualified template;
     jobCCSID int(10);
 end-ds;
 
-dcl-proc main;
+dcl-proc main; // by R. Cozzi
     dcl-pi main extpgm('FIELD_LIST');
 
         inLIBRARY_NAME varchar(128) const;
@@ -510,7 +533,7 @@ dcl-proc main;
         scratchPad.qualFile = getShortName( inFILE_NAME : inLIBRARY_NAME );
 
         if (indy_inRCDFMT >= 0 and %trim(inRCDFMT) <> '');
-            scratchPad.rcdFmt = %UPPER(inRCDFMT);
+            scratchPad.rcdFmt = toUpper(inRCDFMT);
         else;
             scratchPad.rcdFmt = '*ALL';
         endif;
@@ -571,21 +594,23 @@ dcl-proc main;
             return;
         endif;
 
-        dow (*on);
+            // RC: Switched from 'dow (*on)' for V7R2 compatability
+        dow ('1' = '1');
             // Load/reload field list when this is the first field in a format.
             if (scratchPad.nextField = 0 and
                 (scratchPad.onlyOneFmt <> 1 or scratchPad.fieldCount = 0));
-                if (scratchPad.rcdFmt = '*LAST');
+                if (scratchPad.rcdFmt = %char('*LAST'));
                     scratchPad.nextFmt = -1;
                 endif;
-                if (scratchPad.rcdFmt = '*FIRST' or scratchPad.rcdFmt = '*ONLY');
+                if (scratchPad.rcdFmt = %char('*FIRST') or
+                    scratchPad.rcdFmt = %char('*ONLY'));
                     scratchPad.nextFmt = 0;
                 endif;
-                if (scratchPad.rcdFmt <> '*ALL');
+                if (scratchPad.rcdFmt <> %char('*ALL'));
                     scratchPad.onlyOneFmt = 1;
                 endif;
 
-                if (%subst(scratchPad.rcdFmt : 1 : 1) = '*');
+                if (%subst(scratchPad.rcdFmt : 1 : 1) = %char('*'));
                     scratchPad.nextFmt = getNextFmt(scratchPad.curFmt :
                                                     scratchPad.fmtUs :
                                                     scratchPad.nextFmt);
@@ -667,9 +692,16 @@ dcl-proc main;
         indy_outGENERATED_FOR = -1;
 
         select;
-            when (fld.Data_Type in %list('D':'E':'I':'M':'N':'O':'X':'Y'));
+            when (fld.Data_Type = 'D' or
+                  fld.Data_Type = 'E' or
+                  fld.Data_Type = 'I' or
+                  fld.Data_Type = 'M' or
+                  fld.Data_Type = 'N' or
+                  fld.Data_Type = 'O' or
+                  fld.Data_Type = 'X' or
+                  fld.Data_Type = 'Y');
                 SQL_DATATYPE = 'CHAR';
-            when (fld.Data_Type in %list('A':'H'));
+            when (fld.Data_Type = 'A' or fld.Data_Type = 'H');
                 if (fld.Variable_Length_Field_Ind = '1');
                     SQL_DATATYPE = 'VARCHAR';
                 else;
@@ -684,7 +716,9 @@ dcl-proc main;
                 elseif (effLen = 8);
                     SQL_DATATYPE = 'DOUBLE';
                 endif;
-            when (fld.Data_Type in %list('G':'J':'W'));
+            when (fld.Data_Type = 'G' or
+                  fld.Data_Type = 'J' or
+                  fld.Data_Type = 'W');
                 indy_outDBCS_CHARS = 0;
                 if (fld.Variable_Length_Field_Ind = '1');
                     SQL_DATATYPE = 'VARGRAPHIC';
@@ -1019,19 +1053,12 @@ dcl-proc main;
         if (fld.UDT_Name_Length > 0);
             outUDT_NAME = %trimr(%subst(fld.UDT_Name : 1 :
                                         fld.UDT_Name_Length));
+            outUDT_LIBNAME = %trimr(fld.UDT_Library_Name);
         else;
+            indy_outUDT_Name = -1;
             outUDT_NAME = '';
-        endif;
-        outUDT_LIBNAME = %trimr(fld.UDT_Library_Name);
-        if (%trim(outUDT_NAME) = '');
-            indy_outUDT_NAME = -1;
-        else;
-            indy_outUDT_NAME = 0;
-        endif;
-        if (%trim(outUDT_LIBNAME) = '');
             indy_outUDT_LIBNAME = -1;
-        else;
-            indy_outUDT_LIBNAME = 0;
+            outUDT_LIBNAME = '';
         endif;
 
         outSQLSTATE = '00000';
@@ -1063,7 +1090,7 @@ dcl-proc toObjName;
     endif;
 
     if (%subst(wrk : 1 : 1) <> '"');
-        wrk = %upper(wrk);
+        wrk = toUpper(wrk);
     endif;
 
     useLen = %int(%min(%len(%trim(wrk)) : 10));
@@ -1106,16 +1133,21 @@ dcl-proc parseYesNo;
     end-pi;
 
     dcl-s wrk varchar(10);
+    dcl-s startChar char(1);
 
     if (inIndy < 0 or %trim(inValue) = '');
         return *OFF;
     endif;
 
-    wrk = %upper(%trim(inValue));
+    wrk = toUpper(%trim(inValue));
     if (%subst(wrk : 1 : 1) = '*');
         wrk = %subst(wrk : 2);
     endif;
-    return (%subst(wrk : 1 : 1) in %list('1':'Y':'T':'R'));
+    startChar =  %subst(wrk : 1 : 1);
+    return (startChar = '1' or
+            startChar = 'Y' or
+            startChar = 'T' or
+            startChar = 'R');
 end-proc;
 
 dcl-proc createTempUserSpace;
@@ -1144,8 +1176,16 @@ dcl-proc createTempUserSpace;
     dcl-s rtnLib char(10);
 
     // Create unique user space name using the time micro segment
-    uniqueTM = %timestamp(*unique);
-    uniqueID = %subst(%char(uniqueTM) : 21 : 7);
+    // *.. v ...1... v ...2... v ...3... v
+    // YYYY-MM-DD-HH.MM.SS.mmmccc
+    /if Defined(*V7R5M0)
+        uniqueTM = %timestamp(*unique);
+        uniqueID = %subst(%char(uniqueTM) : 21 : 7);
+    /else
+        uniqueTM = %timestamp(*SYS);
+        uniqueID = %subst(%char(uniqueTM) : 19 : 1) +
+                   %subst(%char(uniqueTM) : 21 : 6);
+    /endif
     usName.name = 'C4I' + uniqueID;
     usName.library = 'QTEMP';
 
@@ -1167,8 +1207,7 @@ dcl-proc createTempUserSpace;
         );
         if (ec.bytes_Returned > 0);
             if (g_logToJoblog);
-                snd-msg *INFO %MSG(ec.msgID : 'QCPFMSG' :
-                              %SUBST(ec.msgData : 1 : ec.bytes_Provided - 16));
+                resignalMsg( ec );
             endif;
 
             return *off;
@@ -1189,8 +1228,7 @@ dcl-proc createTempUserSpace;
         );
         if (ec.bytes_Returned > 0);
             if (g_logToJoblog);
-                snd-msg *INFO %MSG(ec.msgID : 'QCPFMSG' :
-                            %SUBST(ec.msgData : 1 : ec.bytes_Provided - 16));
+                resignalMsg( ec );
             endif;
         endif;
         reset ec;
@@ -1198,8 +1236,7 @@ dcl-proc createTempUserSpace;
         QusChgUsrSpaceAttr(rtnLib : usName : autoExtend : ec);
         if (ec.bytes_Returned > 0);
             if (g_logToJoblog);
-                snd-msg *INFO %MSG(ec.msgID : 'QCPFMSG' :
-                            %SUBST(ec.msgData : 1 : ec.bytes_Provided - 16));
+                resignalMsg( ec );
             endif;
         endif;
     endif;
@@ -1224,8 +1261,7 @@ dcl-proc getJobInfo;
             intJob : ec);
     if (ec.bytes_Returned > 0);
         if (g_logToJoblog);
-            snd-msg *INFO %MSG(ec.msgID : 'QCPFMSG' :
-                            %SUBST(ec.msgData : 1 : ec.bytes_Provided - 16));
+            resignalMsg( ec );
         endif;
         return *off;
     endif;
@@ -1265,8 +1301,7 @@ dcl-proc getPtrUsrSpace;
     QUSPTRUS( userSpace : p : ec);
     if (ec.bytes_Returned > 0);
         if (g_logToJoblog);
-            snd-msg *INFO %MSG(ec.msgID : 'QCPFMSG' :
-                            %SUBST(ec.msgData : 1 : ec.bytes_Provided - 16));
+            resignalMsg( ec );
         endif;
         return *NULL;
     endif;
@@ -1424,12 +1459,12 @@ dcl-proc getObjSysName;
     endif;
 
     if (%SUBST(shortObj : 1 : 1) <> '"');
-        outObject = %upper(shortObj);
+        outObject = toUpper(shortObj);
     else;
         outObject  = shortObj;
     endif;
     if (%SUBST(shortLib : 1 : 1) <> '"');
-        outLibrary = %upper(shortLib);
+        outLibrary = toUpper(shortLib);
     else;
         outLibrary = shortLib;
     endif;
@@ -1471,7 +1506,7 @@ dcl-proc resignalMsg;
     end-pi;
 
     dcl-ds fc likeds(QUSEC_T) inz(*LIKEDS);
-    dcl-s msgFile    char(20);
+    dcl-ds msgFile    likeDS(QualObj_t);
     dcl-s msgType    char(10);
     dcl-s msgKey     char(4) inz(*blanks);
     dcl-s msgPrefix  char(2);
@@ -1485,23 +1520,23 @@ dcl-proc resignalMsg;
 
     select;  // Guess the MSGF since QUSEC does not contain it
         when msgPrefix = 'RN';
-            msgFile = 'QRPGLEMSG';
-            %subst(msgFile : 11 : 10) = 'QDEVTOOLS';
+            msgFile.file = 'QRPGLEMSG';
+            msgFile.Library = 'QDEVTOOLS';
         when msgPrefix = 'HT';
-            msgFile = 'QHTTPMSG';
-            %subst(msgFile : 11 : 10) = 'QHTTPSVR';
+            msgFile.file = 'QHTTPMSG';
+            msgFile.Library = 'QHTTPSVR';
         when msgPrefix = 'CE';
-            msgFile = 'QCEEMSG';
-            %subst(msgFile : 11 : 10) = 'QSYS';
+            msgFile.file = 'QCEEMSG';
+            msgFile.Library = 'QSYS';
         when msgPrefix = 'GU';
-            msgFile = 'QGUIMSG';
-            %subst(msgFile : 11 : 10) = 'QSYS';
+            msgFile.file = 'QGUIMSG';
+            msgFile.Library = 'QSYS';
         when msgPrefix = 'IW';
-            msgFile = 'QIWSMSG';
-            %subst(msgFile : 11 : 10) = 'QSYS';
+            msgFile.file = 'QIWSMSG';
+            msgFile.Library = 'QSYS';
         other;      // CP and everything else use QCPFMSG
-            msgFile = 'QCPFMSG';
-            %subst(msgFile : 11 : 10) = '*LIBL';
+            msgFile.file = 'QCPFMSG';
+            msgFile.Library = '*LIBL';
     endsl;
 
     select;
@@ -1527,5 +1562,168 @@ dcl-proc resignalMsg;
              msgDataLen : msgType : '*' : 1 : msgKey : fc);
 end-proc;
 
+    ////////////////////////////////////////////////////////////////////////
+    // SndMsgText - Simplified SNDMSG for simple Text messages
+    //    sndMsgText('*info'  : 'The app failed!')
+    ////////////////////////////////////////////////////////////////////////
+
+dcl-proc sndmsgText;
+    dcl-pi sndmsgText;
+        inMsgType  varchar(10)  Const;
+        inMsgtext  varchar(1024) Const;
+    end-pi;
+    dcl-s msgid char(7) inz('CPF9897');
+    dcl-s msgType char(10) inz('*INFO');
+    dcl-ds msgFile LikeDS(QualObj_T);
+    dcl-s msgText varchar(1024);
+
+        msgFile.file = 'QCPFMSG';
+        msgFile.library = '*LIBL';
+
+    if (%Parms() >= %ParmNum(inMsgType) and %Addr(inMsgType) <> *NULL);
+        msgType = %trimR(inMsgType);
+    else;
+        msgType = '*INFO';
+    endif;
+    if (%Parms() >= %ParmNum(inMsgText) and %Addr(inMsgText) <> *NULL);
+        msgText = %trimR(inMsgText);
+    endif;
+    if (%len(msgText) > 0);
+        sndMsg(msgType : msgID : msgFile : msgText);
+    endif;
+
+end-proc sndMsgText;
+    ////////////////////////////////////////////////////////////////////////
+    // SndMsg until you have SND-MSG PTFs installed
+    //        snd-msg *INFO %MSG(ec.msgID : 'QCPFMSG' :
+    //                  %SUBST(ec.msgData : 1 : ec.bytes_Provided - 16));
+    ////////////////////////////////////////////////////////////////////////
+dcl-proc sndmsg;
+    dcl-pi sndmsg;
+        inMsgtype  varchar(10) Const OPTIONS(*OMIT);
+        inMSGID    varchar(7)  Const OPTIONS(*OMIT);
+        inMSGFile  likeDS(qualObj_t) Const OPTIONS(*OMIT:*NOPASS);
+        inMsgData  char(1024)  Const OPTIONS(*OMIT:*NOPASS);
+        inMsgDataLen int(10)   Const OPTIONS(*OMIT:*NOPASS);
+    end-pi;
+
+    dcl-ds fc likeds(QUSEC_T) inz(*LIKEDS);
+    dcl-ds msgFile    likeDS(QualObj_T);
+    dcl-s msgType    char(10);
+    dcl-s msgid      char(7);
+    dcl-s msgKey     char(4) inz(*blanks);
+    dcl-s msgPrefix  char(2);
+    dcl-s msgData    char(1024);
+    dcl-s msgDataLen int(10);
+
+    if (%Parms() = 0);
+        return;
+    endif;
+    if (%Parms() >= %ParmNum(inMsgType) and %Addr(inMsgType) <> *NULL);
+        msgType = %trimR(inMsgType);
+    endif;
+    msgType = toUpper(msgType);
+
+    if (%Parms() >= %ParmNum(inMSGID) and %Addr(inMSGID) <> *NULL);
+        msgid = %trimR(inMSGID);
+    else;
+        msgid = 'CPF9897';
+    endif;
+
+     msgid = toUpper(msgid);
+
+    if (%Parms() >= %ParmNum(inMsgData) and %Addr(inMsgData) <> *NULL);
+        if (%Parms() >= %ParmNum(inMsgDataLen) and
+            %Addr(inMsgDataLen) <> *NULL);
+            msgdata = %SUBST(inMsgData : 1 : inMsgDataLen);
+        else;
+            msgdata = %TrimR(inMsgData);
+            msgDataLen = %len(%trimR(msgData));
+        endif;
+    endif;
+
+    if (%Parms() >= %ParmNum(inMsgFile) and %Addr(inMsgFile) <> *NULL);
+        eval-corr msgFile = inMsgFile;
+    elseif (msgid <> '');  // Else Guess the MSGFile name using the MSGID
+        msgPrefix = %subst(msgid : 1 : 2);
+        select;  // Guess the MSGF since QUSEC does not contain it
+            when msgPrefix = 'RN';
+                msgFile.file = 'QRPGLEMSG';
+                msgFile.library  = 'QDEVTOOLS';
+            when msgPrefix = 'HT';
+                msgFile.file = 'QHTTPMSG';
+                msgFile.library  = 'QHTTPSVR';
+            when msgPrefix = 'CE';
+                msgFile.file = 'QCEEMSG';
+                msgFile.library = 'QSYS';
+            when msgPrefix = 'GU';
+                msgFile.file = 'QGUIMSG';
+                msgFile.Library = 'QSYS';
+            when msgPrefix = 'IW';
+                msgFile.file = 'QIWSMSG';
+                msgFile.Library = 'QSYS';
+            other;      // CP and everything else use QCPFMSG
+                msgFile.file = 'QCPFMSG';
+                msgFile.Library = '*LIBL';
+        endsl;
+    endif;
+    if (msgType = ' ');
+        select;
+            when %subst(msgid : 3 : 1) = 'E';
+                msgType = '*ESCAPE';
+            when %subst(msgid : 3 : 1) = 'D';
+                msgType = '*DIAG';
+            when %subst(msgid : 3 : 1) = 'C';
+                msgType = '*COMP';
+            other;      // F, I and everything else
+                msgType = '*INFO';
+        endsl;
+    endif;
+
+    QMHSNDPM(msgid : msgFile : msgdata :
+             msgDataLen : msgType : '*' : 1 : msgKey : fc);
+end-proc;
+
+    dcl-proc toUpper;
+        dcl-pi toUpper varchar(1024) rtnparm;
+            inputText varchar(1024) Const;
+        end-pi;
+        return cvtCase( inputTExt : TO_UPPER);
+    end-proc toUpper;
+    dcl-proc toLower;
+        dcl-pi toLower varchar(1024) rtnparm;
+            inputText varchar(1024) Const;
+        end-pi;
+        return cvtCase( inputTExt : TO_LOWER);
+    end-proc toLower;
+
+
+         dcl-proc cvtCase;
+           dcl-pi cvtCase varchar(4096) rtnparm;
+              inputText   varchar(4096) Const;
+                 // To Upper or Lower Default(UPPER)
+              direction    int(5) Const OPTIONS(*NOPASS);
+           end-pi;
+
+           dcl-s  output char(4096);
+           dcl-ds frcb likeDS(FRCB_T) Inz(*LIKEDS);
+           dcl-ds ec   likeDS(QUSEC_T) Inz(*LIKEDS);
+           dcl-s  c   int(10) inz(0);
+           dcl-s  len int(10) inz(0);
+
+           reset ec;
+           ec.size = %size(ec);
+
+           frcb.CvtTo = TO_UPPER;
+           if (%Parms() >= %ParmNum(direction) and %Addr(direction) <> *NULL);
+             frcb.CvtTo = direction;
+            else;
+             frcb.CvtTo = TO_UPPER;
+            endif;
+           len = %min(%len(inputText) : %size(output));
+           // Call QlgConvertCase to convert to requested case
+           QlgConvertCase(frcb : inputText : output : len : ec);
+           return %TrimR(output);
+         end-proc;
 `;
 }

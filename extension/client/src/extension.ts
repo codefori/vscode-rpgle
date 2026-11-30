@@ -11,7 +11,6 @@ import * as columnAssist from "./language/columnAssist";
 import { registerBracketMatcher, registerJumpToMatchingBlock } from "./language/bracketMatcher";
 import { registerCommentStatementCommand, registerUncommentStatementCommand, registerToggleCommentCommand } from './commentStmt';
 
-
 import {
 	LanguageClient,
 	LanguageClientOptions,
@@ -26,7 +25,7 @@ import { checkAndWait, loadBase } from './base';
 import { registerCommands } from './commands';
 import { setLanguageSettings } from './language/config';
 import { fieldListChecker } from '../../../language/components/field_list';
-import { initRpgleOutput } from '../../../language/components/logger';
+import { initRpgleOutput, logInfo } from '../../../language/components/logger';
 
 let client: LanguageClient;
 
