@@ -6,8 +6,6 @@
  */
 const fieldListSqlTemplate = `
 
--- SPDX-License-Identifier: Apache-2.0
--- Copyright (c) 1996-2026 by R. Cozzi, Jr.
 -- @author BobCozzi
 
 CREATE OR REPLACE FUNCTION \${library}.FIELD_LIST(
