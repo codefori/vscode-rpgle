@@ -150,7 +150,7 @@ export function buildRequestHandlers(client: LanguageClient) {
 					command: `QSYS/DSPFFD FILE(${parts.schema}/${parts.table}) OUTPUT(*OUTFILE) OUTFILE(${fullPath})`,
 					environment: `ile`,
 					throughSQL: true
-				} as any);
+				});
 				const resultCode = outfileRes.code || 0;
 				if (resultCode === 0) {
 					const data = await connection.runSQL(`SELECT * FROM ${tempLib}.${randomFile}`);
