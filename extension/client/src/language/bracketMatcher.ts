@@ -8,7 +8,6 @@ type BracketPair = BlockPair;
 // Configuration keys for bracket matching features
 const CONFIG_KEY = 'bracketHighlightingEnabled';
 const MISMATCH_STYLE_KEY = 'bracketMismatchStyle';
-const JUMP_ENABLED_KEY = 'bracketJumpEnabled';
 const MAX_LINES_KEY = 'bracketHighlightingMaxLines';
 
 // Above this many lines bracket analysis is skipped for responsiveness.
@@ -46,8 +45,9 @@ interface CacheEntry {
 	version: number;
 	text: string;
 	matches: BlockMatch[];
-	errorRanges: { range: vscode.Range; keyword: string }[];
-	// O(1) lookup maps built at preload time so cursor moves never re-scan
+	// Undefined for jump-only analysis until highlighting computes mismatch ranges.
+	errorRanges?: { range: vscode.Range; keyword: string }[];
+	// O(1) lookup maps built during preload or on the first jump.
 	matchIndexByOffset: Map<number, number>;     // offset → index in matches[]
 	blockIndicesByMatch: Map<number, number[]>;  // match index → block indices
 }
@@ -123,18 +123,11 @@ export function registerBracketMatcher(context: vscode.ExtensionContext) {
 			}
 		}
 
-		if (e.affectsConfiguration('vscode-rpgle.' + CONFIG_KEY) ||
-			e.affectsConfiguration('vscode-rpgle.' + JUMP_ENABLED_KEY)) {
+		if (e.affectsConfiguration('vscode-rpgle.' + CONFIG_KEY)) {
 			const newConfig = vscode.workspace.getConfiguration('vscode-rpgle');
 			const highlightingEnabled = newConfig.get<boolean>(CONFIG_KEY, true);
-			const jumpEnabled = newConfig.get<boolean>(JUMP_ENABLED_KEY, true);
 
-			if (!highlightingEnabled && !jumpEnabled) {
-				// Both disabled — dispose everything and clear cache
-				disposeBracketMatcher();
-				analysisCache.clear();
-			} else if (!highlightingEnabled) {
-				// Highlighting off, jump still on — dispose decorations but keep cache
+			if (!highlightingEnabled) {
 				disposeBracketMatcher();
 			} else {
 				// Highlighting on — activate if not already active
@@ -149,10 +142,8 @@ export function registerBracketMatcher(context: vscode.ExtensionContext) {
 	// Check if feature is enabled initially
 	const config = vscode.workspace.getConfiguration('vscode-rpgle');
 	const highlightingEnabled = config.get<boolean>(CONFIG_KEY, true);
-	const jumpEnabled = config.get<boolean>(JUMP_ENABLED_KEY, true);
 
-	// Activate decoration/listener infrastructure only when at least one feature needs it
-	if (highlightingEnabled || jumpEnabled) {
+	if (highlightingEnabled) {
 		activateBracketMatcher();
 	}
 }
@@ -336,11 +327,8 @@ function buildLookupMaps(
 function preloadCache(document: vscode.TextDocument) {
 	const config = vscode.workspace.getConfiguration('vscode-rpgle');
 	const highlightingEnabled = config.get<boolean>(CONFIG_KEY, true);
-	const jumpEnabled = config.get<boolean>(JUMP_ENABLED_KEY, true);
 
-	// Matrix optimization: only build what the active settings actually need
-	// false/false → nothing needed, skip entirely
-	if (!highlightingEnabled && !jumpEnabled) return;
+	if (!highlightingEnabled) return;
 
 	if (exceedsBracketLineLimit(document)) {
 		analysisCache.delete(document.uri.toString());
@@ -349,16 +337,17 @@ function preloadCache(document: vscode.TextDocument) {
 
 	try {
 		const docUri = document.uri.toString();
-		if (analysisCache.has(docUri) && analysisCache.get(docUri)!.version === document.version) return;
-
 		const text = document.getText();
+		const cached = analysisCache.get(docUri);
+		if (cached && cached.version === document.version && cached.text === text) {
+			if (cached.errorRanges !== undefined) return;
+			cached.errorRanges = findAllMismatchedClosingKeywords(document, cached.matches);
+			return;
+		}
+
 		const matches = findAllMatches(text, document);
 
-		// true/true or true/false → full cache including errorRanges (O(n²) mismatch scan)
-		// false/true → partial cache: matches + maps only, skip errorRanges
-		const errorRanges = highlightingEnabled
-			? findAllMismatchedClosingKeywords(document, matches)
-			: [];
+		const errorRanges = findAllMismatchedClosingKeywords(document, matches);
 
 		const { matchIndexByOffset, blockIndicesByMatch } = buildLookupMaps(text, matches);
 
@@ -397,6 +386,8 @@ function disposeBracketMatcher() {
 
 	// Clear current block info
 	currentBlockInfo = undefined;
+	currentErrorRanges = [];
+	analysisCache.clear();
 	lineLimitNotified.clear();
 }
 
@@ -457,9 +448,11 @@ function updateDecorationsImpl(editor: vscode.TextEditor) {
 
 	const cached = analysisCache.get(docUri);
 	if (cached && cached.version === document.version && cached.text === text) {
-		// Cache hit — pure O(1) lookups from here
+		// Reuse matches and maps; complete jump-only entries with mismatch ranges.
 		allMatches = cached.matches;
-		allErrorRangesWithInfo = cached.errorRanges;
+		allErrorRangesWithInfo = cached.errorRanges ??
+			findAllMismatchedClosingKeywords(document, cached.matches);
+		cached.errorRanges = allErrorRangesWithInfo;
 		matchIndexByOffset = cached.matchIndexByOffset;
 		blockIndicesByMatch = cached.blockIndicesByMatch;
 	} else {
@@ -1396,6 +1389,13 @@ export function registerJumpToMatchingBlock(context: vscode.ExtensionContext) {
 				const maps = buildLookupMaps(text, allMatches);
 				matchIndexByOffset = maps.matchIndexByOffset;
 				blockIndicesByMatch = maps.blockIndicesByMatch;
+				analysisCache.set(docUri, {
+					version: document.version,
+					text,
+					matches: allMatches,
+					matchIndexByOffset,
+					blockIndicesByMatch
+				});
 			}
 
 			// First try the word directly under the cursor, then fall back to scanning
