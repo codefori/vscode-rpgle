@@ -27,6 +27,7 @@ import { registerCommands } from './commands';
 import { setLanguageSettings } from './language/config';
 import { fieldListChecker } from '../../../language/components/field_list';
 import { initRpgleOutput, logError, logInfo } from '../../../language/components/logger';
+import { rpgleSqlJob } from '../../../language/components/dedicatedSqlJob';
 
 let client: LanguageClient;
 let fieldListRegistered = false;
@@ -132,7 +133,14 @@ export function activate(context: ExtensionContext) {
 		if (instance && base) {
 			// When the connection is established
 			instance.subscribe(context, "connected", "vscode-rpgle", () => {
+				// The dedicated SQL job belonged to the previous connection.
+				rpgleSqlJob.reset();
 				clearTableCache(client);
+			});
+
+			// Code for IBM i ends the Mapepire jobs on disconnect, drop ours too.
+			instance.subscribe(context, "disconnected", "vscode-rpgle", () => {
+				rpgleSqlJob.reset();
 			});
 
 			// When the library list changes
@@ -163,9 +171,10 @@ export function activate(context: ExtensionContext) {
 	// context.subscriptions.push(...initBuilder(client));
 }
 
-export function deactivate(): Thenable<void> | undefined {
-	if (!client) {
-		return undefined;
+export async function deactivate(): Promise<void> {
+	await rpgleSqlJob.reset();
+
+	if (client) {
+		await client.stop();
 	}
-	return client.stop();
 }

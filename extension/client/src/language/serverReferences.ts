@@ -2,6 +2,7 @@ import { ConnectionConfig, IBMiMember } from "@halcyontech/vscode-ibmi-types";
 import IBMi from "@halcyontech/vscode-ibmi-types/api/IBMi";
 import { commands, Definition, DocumentSymbol, languages, Location, ProgressLocation, Range, SymbolInformation, SymbolKind, TextDocument, Uri, window, workspace } from "vscode";
 import { getInstance } from "../base";
+import { rpgleSqlJob } from "../../../../language/components/dedicatedSqlJob";
 
 export function getServerSymbolProvider() {
 	let latestFetch: ExportInfo[] | undefined;
@@ -188,7 +189,7 @@ async function binderLookup(connection: IBMi, libraryList: string[], filter: { s
 	let exports: ExportInfo[] = [];
 
 	try {
-		const results = await connection.runSQL(statement);
+		const results = await rpgleSqlJob.runSQL(connection, statement);
 
 		exports = results.map((r): ExportInfo => {
 			return {
