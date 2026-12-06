@@ -42,6 +42,21 @@
 					"default": true,
 					"description": "Whether to show the fixed-format ruler by default."
 				},
+				"vscode-rpgle.rulerPosition": {
+					"type": "string",
+					"default": "above",
+					"enum": [
+						"above",
+						"below",
+						"codeLens"
+					],
+					"markdownEnumDescriptions": [
+						"Draw the ruler over the line above the cursor. That line is hidden while the cursor is below it.",
+						"Draw the ruler over the line below the cursor. That line is hidden while the cursor is above it.",
+						"Insert the ruler above the cursor line as a CodeLens, so no line is hidden. It needs `#editor.codeLens#`. So that the columns line up, `#editor.codeLensFontFamily#` and `#editor.codeLensFontSize#` are set to the editor font for `[rpgle]` and `[rpg]` in the user settings."
+					],
+					"markdownDescription": "Where to show the fixed-format ruler."
+				},
 				"vscode-rpgle.logLevel": {
 					"type": "string",
 					"default": "info",
