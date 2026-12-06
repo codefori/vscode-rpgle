@@ -4,6 +4,7 @@ import { LanguageClient } from 'vscode-languageclient/node';
 import { getInstance } from './base';
 import { fieldListChecker } from '../../../language/components/field_list';
 import { IBMiMember } from '@halcyontech/vscode-ibmi-types';
+import type IBMi from '@halcyontech/vscode-ibmi-types/api/IBMi';
 import { queryFieldList, convertFieldListToDspffdFormat } from '../../../language/components/fieldListQuery';
 import { logError, logInfo, logWarn } from '../../../language/components/logger';
 import { shouldUseCachedTableMetadata, TableCacheEntry } from '../../../language/utils/tableCache';
@@ -30,6 +31,30 @@ function parseTableName(table: string): { schema: string; file: string } {
 		schema: parts.length >= 2 ? parts[parts.length - 2] : `*LIBL`,
 		file: parts[parts.length - 1] || ``,
 	};
+}
+
+function formatCLMessages(messages: { id?: string; text?: string }[] | undefined): string {
+	return (messages || []).map(message => `${message.id}: ${message.text}`).join(`; `) || `no messages`;
+}
+
+/**
+ * runCL(..., true) and runSQL run in Code for IBM i's SQL job, which keeps its own
+ * library list. runCommand({ environment: 'ile' }) prepends this same CHGLIBL, but
+ * runCL/runSQL don't, so *LIBL lookups would miss the user's libraries.
+ */
+async function applyLibraryListToSqlJob(connection: IBMi) {
+	const config = connection.getConfig();
+	const currentLibrary = /^\*CURLIB$/i.test(config.currentLibrary || ``) ? `` : (config.currentLibrary || ``);
+	const libraryList = [...new Set(config.libraryList || [])];
+
+	const result = await connection.runCL(
+		`QSYS/CHGLIBL CURLIB(${currentLibrary || `*CRTDFT`}) LIBL(${libraryList.length ? libraryList.join(` `) : `*NONE`})`,
+		true
+	);
+
+	if (!result.success) {
+		logWarn(`[vscode-rpgle] CHGLIBL failed in the SQL job, *LIBL lookups may miss libraries: ${formatCLMessages(result.data)}`);
+	}
 }
 
 function getTableCacheKey(table: string): string {
@@ -249,6 +274,7 @@ export function buildRequestHandlers(client: LanguageClient) {
 						);
 
 						if (!outfileRes.success) {
+							logWarn(`[vscode-rpgle] DSPFFD failed for ${cacheKey}: ${formatCLMessages(outfileRes.data)}`);
 							return undefined;
 						}
 
@@ -261,6 +287,11 @@ export function buildRequestHandlers(client: LanguageClient) {
 					};
 
 					try {
+						// Both providers resolve *LIBL in the SQL job, which runCL/runSQL don't give the user's library list.
+						if (parts.schema === `*LIBL`) {
+							await applyLibraryListToSqlJob(connection);
+						}
+
 						let data: any[] | undefined;
 						let source: 'UDTF' | 'DSPFFD' = 'DSPFFD';
 
