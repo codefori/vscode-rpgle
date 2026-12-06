@@ -2,6 +2,87 @@
  * Utility functions for detecting SQL embedded blocks in RPGLE code
  */
 
+/** State of the SQL scan at a given point of the source. */
+interface SqlScanState {
+	inSql: boolean;
+	sqlMode: 'free' | 'fixed' | undefined;
+	// Keep SQL string state for free-form EXEC SQL blocks so semicolons inside
+	// SQL literals do not terminate the block.
+	inSqlString: boolean;
+	sqlStringChar: string;
+}
+
+// Fixed-format SQL accepts C/ in column 6 (often with sequence numbers in
+// columns 1-5), but we also allow leading-whitespace-only variants.
+const fixedExecRegex = /^(?:.{5}[cC]\/\s*exec\s+sql\b|\s*[cC]\/\s*exec\s+sql\b)/i;
+const fixedEndExecRegex = /^(?:.{5}[cC]\/\s*end-?exec\b|\s*[cC]\/\s*end-?exec\b)/i;
+const freeExecRegex = /^\s*exec\s+sql\b/i;
+
+const newSqlScanState = (): SqlScanState => ({ inSql: false, sqlMode: undefined, inSqlString: false, sqlStringChar: '' });
+
+const leaveSql = (state: SqlScanState) => {
+	state.inSql = false;
+	state.sqlMode = undefined;
+	state.inSqlString = false;
+	state.sqlStringChar = '';
+};
+
+/**
+ * Updates `state` with the content of one line (or the part of it before the checked position).
+ * @param text The full text content
+ * @param lineStart Offset of the line in `text`
+ * @param lineToProcess The line content to scan, without the line terminator
+ */
+function scanSqlLine(text: string, state: SqlScanState, lineStart: number, lineToProcess: string) {
+	const updateStringState = (scan: { inString: boolean; stringChar: string }) => {
+		state.inSqlString = scan.inString;
+		state.sqlStringChar = scan.stringChar;
+	};
+
+	if (!state.inSql) {
+		const fixedExecMatch = lineToProcess.match(fixedExecRegex);
+		if (fixedExecMatch) {
+			const startIndex = lineStart + (fixedExecMatch.index ?? 0);
+			if (!isInCommentOrString(text, startIndex)) {
+				state.inSql = true;
+				state.sqlMode = 'fixed';
+			}
+		} else {
+			const freeExecMatch = lineToProcess.match(freeExecRegex);
+			if (freeExecMatch) {
+				const startIndex = lineStart + (freeExecMatch.index ?? 0);
+				if (!isInCommentOrString(text, startIndex)) {
+					state.inSql = true;
+					state.sqlMode = 'free';
+
+					const afterExec = lineToProcess.substring((freeExecMatch.index || 0) + freeExecMatch[0].length);
+					if (scanForSqlTerminator(afterExec, updateStringState, state.inSqlString, state.sqlStringChar)) {
+						leaveSql(state);
+					}
+				}
+			}
+		}
+	} else if (state.sqlMode === 'fixed') {
+		const fixedEndMatch = lineToProcess.match(fixedEndExecRegex);
+		if (fixedEndMatch) {
+			const endIndex = lineStart + (fixedEndMatch.index ?? 0);
+			if (!isInCommentOrString(text, endIndex)) {
+				leaveSql(state);
+			}
+		}
+	} else if (state.sqlMode === 'free') {
+		if (scanForSqlTerminator(lineToProcess, updateStringState, state.inSqlString, state.sqlStringChar)) {
+			leaveSql(state);
+		}
+	}
+}
+
+/** Returns the end offset (exclusive, before `\n`) of the line starting at `lineStart`. */
+function lineEndAt(text: string, lineStart: number) {
+	const lineEnd = text.indexOf('\n', lineStart);
+	return lineEnd === -1 ? text.length : lineEnd;
+}
+
 /**
  * Check if a position is inside an embedded SQL block
  * @param text The full text content
@@ -14,81 +95,18 @@ export function isInSqlBlock(text: string, offset: number): boolean {
 
 	// Track whether we are currently inside an SQL block while scanning
 	// from the start of the source up to the target offset.
-	let inSql = false;
-	let sqlMode: 'free' | 'fixed' | undefined;
-
-	// Keep SQL string state for free-form EXEC SQL blocks so semicolons inside
-	// SQL literals do not terminate the block.
-	let inSqlString = false;
-	let sqlStringChar = '';
-
-	// Fixed-format SQL accepts C/ in column 6 (often with sequence numbers in
-	// columns 1-5), but we also allow leading-whitespace-only variants.
-	const fixedExecRegex = /^(?:.{5}[cC]\/\s*exec\s+sql\b|\s*[cC]\/\s*exec\s+sql\b)/i;
-	const fixedEndExecRegex = /^(?:.{5}[cC]\/\s*end-?exec\b|\s*[cC]\/\s*end-?exec\b)/i;
-	const freeExecRegex = /^\s*exec\s+sql\b/i;
+	const state = newSqlScanState();
 
 	let lineStart = 0;
 	while (lineStart <= safeOffset) {
-		let lineEnd = text.indexOf('\n', lineStart);
-		if (lineEnd === -1) lineEnd = text.length;
+		const lineEnd = lineEndAt(text, lineStart);
 
 		const fullLine = text.substring(lineStart, lineEnd).replace(/\r$/, '');
 		const isTargetLine = safeOffset <= lineEnd;
 		const targetColumn = Math.max(0, safeOffset - lineStart);
 		const lineToProcess = isTargetLine ? fullLine.substring(0, targetColumn) : fullLine;
 
-		if (!inSql) {
-			const fixedExecMatch = lineToProcess.match(fixedExecRegex);
-			if (fixedExecMatch) {
-				const startIndex = lineStart + (fixedExecMatch.index ?? 0);
-				if (!isInCommentOrString(text, startIndex)) {
-					inSql = true;
-					sqlMode = 'fixed';
-				}
-			} else {
-				const freeExecMatch = lineToProcess.match(freeExecRegex);
-				if (freeExecMatch) {
-					const startIndex = lineStart + (freeExecMatch.index ?? 0);
-					if (!isInCommentOrString(text, startIndex)) {
-						inSql = true;
-						sqlMode = 'free';
-
-						const afterExec = lineToProcess.substring((freeExecMatch.index || 0) + freeExecMatch[0].length);
-						if (scanForSqlTerminator(afterExec, (state) => {
-							inSqlString = state.inString;
-							sqlStringChar = state.stringChar;
-						}, inSqlString, sqlStringChar)) {
-							inSql = false;
-							sqlMode = undefined;
-							inSqlString = false;
-							sqlStringChar = '';
-						}
-					}
-				}
-			}
-		} else if (sqlMode === 'fixed') {
-			const fixedEndMatch = lineToProcess.match(fixedEndExecRegex);
-			if (fixedEndMatch) {
-				const endIndex = lineStart + (fixedEndMatch.index ?? 0);
-				if (!isInCommentOrString(text, endIndex)) {
-					inSql = false;
-					sqlMode = undefined;
-					inSqlString = false;
-					sqlStringChar = '';
-				}
-			}
-		} else if (sqlMode === 'free') {
-			if (scanForSqlTerminator(lineToProcess, (state) => {
-				inSqlString = state.inString;
-				sqlStringChar = state.stringChar;
-			}, inSqlString, sqlStringChar)) {
-				inSql = false;
-				sqlMode = undefined;
-				inSqlString = false;
-				sqlStringChar = '';
-			}
-		}
+		scanSqlLine(text, state, lineStart, lineToProcess);
 
 		if (isTargetLine || lineEnd === text.length) {
 			break;
@@ -97,7 +115,59 @@ export function isInSqlBlock(text: string, offset: number): boolean {
 		lineStart = lineEnd + 1;
 	}
 
-	return inSql;
+	return state.inSql;
+}
+
+/**
+ * Creates a checker equivalent to `isInSqlBlock(text, offset)` for many offsets of the same text.
+ * The text is scanned once, so each check only scans the line of the offset,
+ * instead of the whole text up to the offset.
+ * @param text The full text content
+ * @returns A function telling whether an offset of `text` is inside a SQL block
+ */
+export function createSqlBlockChecker(text: string): (offset: number) => boolean {
+	// Offset of each line and the scan state at its start
+	const lineStarts: number[] = [];
+	const lineStates: SqlScanState[] = [];
+
+	const state = newSqlScanState();
+	let lineStart = 0;
+	while (true) {
+		const lineEnd = lineEndAt(text, lineStart);
+		lineStarts.push(lineStart);
+		lineStates.push({ ...state });
+
+		scanSqlLine(text, state, lineStart, text.substring(lineStart, lineEnd).replace(/\r$/, ''));
+
+		if (lineEnd === text.length) {
+			break;
+		}
+
+		lineStart = lineEnd + 1;
+	}
+
+	return (offset: number) => {
+		const safeOffset = Math.max(0, Math.min(offset, text.length));
+
+		// Last line starting at or before the offset
+		let low = 0;
+		let high = lineStarts.length - 1;
+		while (low < high) {
+			const middle = Math.ceil((low + high) / 2);
+			if (lineStarts[middle] <= safeOffset) {
+				low = middle;
+			} else {
+				high = middle - 1;
+			}
+		}
+
+		const start = lineStarts[low];
+		const fullLine = text.substring(start, lineEndAt(text, start)).replace(/\r$/, '');
+		const lineState = { ...lineStates[low] };
+		scanSqlLine(text, lineState, start, fullLine.substring(0, safeOffset - start));
+
+		return lineState.inSql;
+	};
 }
 
 function scanForSqlTerminator(

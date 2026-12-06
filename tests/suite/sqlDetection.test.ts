@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { isInSqlBlock, isInCommentOrString } from '../../language/utils/sqlDetection';
+import { isInSqlBlock, isInCommentOrString, createSqlBlockChecker } from '../../language/utils/sqlDetection';
 
 describe('sqlDetection', () => {
 	describe('isInSqlBlock', () => {
@@ -263,5 +263,48 @@ endif;`;
 			expect(isInCommentOrString(code, offset)).to.be.true;
 			expect(isInSqlBlock(code, offset)).to.be.false;
 		});
+	});
+
+	describe('createSqlBlockChecker', () => {
+		const sources: { [name: string]: string } = {
+			free: [
+				`**free`,
+				`dcl-s x int(10);`,
+				`exec sql declare c1 cursor for select * from t for read only;`,
+				`exec sql select count(*) into :x from t`,
+				`  where a = ';' and b = 'it''s';`,
+				`for x = 1 to 10; // exec sql select;`,
+				`  dsply 'exec sql select';`,
+				`endfor;`,
+				`exec sql`,
+				`  update t set a = 1;`,
+				``,
+			].join(`\r\n`),
+			fixed: [
+				`     C/EXEC SQL`,
+				`     C+ DECLARE CUSTCUR CURSOR FOR`,
+				`     C+   SELECT * FROM QIWS.QCUSTCDT FOR UPDATE`,
+				`     C/END-EXEC`,
+				`     C                   EVAL      X = 1`,
+				`00100C/EXEC SQL SELECT 1 INTO :X FROM SYSIBM.SYSDUMMY1`,
+				`00200C/END-EXEC`,
+				`      /free`,
+				`        exec sql select 1 into :x from sysibm.sysdummy1;`,
+				`        x = 'string +`,
+				`        exec sql still a string';`,
+				`      /end-free`,
+			].join(`\n`),
+			unterminated: `**free\nexec sql select * from t\nwhere 1 = 1`,
+			empty: ``,
+		};
+
+		for (const [name, text] of Object.entries(sources)) {
+			it(`gives the same result as isInSqlBlock for every offset (${name})`, () => {
+				const isInSql = createSqlBlockChecker(text);
+				for (let offset = -1; offset <= text.length + 1; offset++) {
+					expect(isInSql(offset), `offset ${offset}`).to.equal(isInSqlBlock(text, offset));
+				}
+			});
+		}
 	});
 });

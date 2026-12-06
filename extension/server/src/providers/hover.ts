@@ -6,6 +6,50 @@ import { Keywords } from '../../../../language/ile/parserTypes';
 import Cache from '../../../../language/models/cache';
 import Declaration from '../../../../language/models/declaration';
 import { ParserFactory } from '../../../../language/parserFactory';
+import { describeType } from '../../../../language/models/typeDescription';
+
+/**
+ * Describes where the data type of `symbol` comes from (LIKE, LIKEDS, LIKEREC, files),
+ * as markdown lines for the hover.
+ */
+export function getTypeDetails(doc: Cache, symbol: Declaration, currentPath: string): string[] {
+	// LIKE names are resolved where the symbol is declared
+	const line = symbol.position && symbol.position.path === currentPath ? symbol.position.range.line : -1;
+	const procedure = line >= 0 ? doc.findProcedurebyLine(line) : undefined;
+	const files = [...(procedure?.scope?.files || []), ...doc.files];
+
+	const description = describeType(symbol, name => doc.findDefinition(line, name), files);
+	const details: string[] = [];
+
+	if (description.via.length > 0) {
+		const chain = description.via.map(def => `\`${def.name}\``).join(` → `);
+		details.push(description.type ? `*Type:* \`${description.type}\` (from ${chain})` : `*Like:* ${chain}`);
+	}
+
+	if (description.structure && !description.recordFormat) {
+		const structure = description.structure;
+		const subfields = structure.subItems.length;
+		let based = `*Based on:* \`${structure.name}\` (${subfields} subfield${subfields === 1 ? `` : `s`})`;
+		if (structure.position && structure.position.path !== currentPath) {
+			based += ` in \`${structure.position.path}:${structure.position.range.line + 1}\``;
+		}
+		details.push(based);
+	}
+
+	if (description.file && description.recordFormat) {
+		details.push(`*File:* \`${description.file.name}\`, record format \`${description.recordFormat.name}\``);
+	}
+
+	return details;
+}
+
+/** The keywords of a parameter, with the data type it resolves to when defined with LIKE */
+export function getParameterType(doc: Cache, parm: Declaration, currentPath: string): string {
+	const keywords = prettyKeywords(parm.keyword);
+	const line = parm.position && parm.position.path === currentPath ? parm.position.range.line : -1;
+	const description = describeType(parm, name => doc.findDefinition(line, name), doc.files);
+	return description.via.length > 0 && description.type ? `${keywords} → ${description.type}` : keywords;
+}
 
 export default async function hoverProvider(params: HoverParams): Promise<Hover | undefined> {
 	const currentPath = params.textDocument.uri;
@@ -93,7 +137,7 @@ export default async function hoverProvider(params: HoverParams): Promise<Hover 
 					markdown += `\`\`\`vb\n${symbol.name}(`;
 
 					if (symbol.subItems.length > 0) {
-						markdown += `\n  ${symbol.subItems.map(parm => `${parm.name}: ${prettyKeywords(parm.keyword)}`).join(`,\n  `)}\n`;
+						markdown += `\n  ${symbol.subItems.map(parm => `${parm.name}: ${getParameterType(doc, parm, currentPath)}`).join(`,\n  `)}\n`;
 					}
 
 					markdown += `): ${returnValue}\n\`\`\` \n`;
@@ -139,6 +183,12 @@ export default async function hoverProvider(params: HoverParams): Promise<Hover 
 					const displayName = (symbol.type === `subitem` && qualifiedName) ? qualifiedName : symbol.name;
 
 					let markdown = `\`${displayName} ${prettyKeywords(symbol.keyword)}\` (${refs} reference${refs === 1 ? `` : `s`})`;
+
+					// Where the data type comes from: LIKE, LIKEDS, LIKEREC and files
+					const typeDetails = getTypeDetails(doc, symbol, currentPath);
+					if (typeDetails.length > 0) {
+						markdown += `\n\n${typeDetails.join(`  \n`)}`;
+					}
 
 					// Add description if available
 					const descriptionTag = symbol.tags.find(tag => tag.tag === `description`);

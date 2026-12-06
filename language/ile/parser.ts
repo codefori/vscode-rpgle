@@ -1324,6 +1324,27 @@ export default class Parser {
 								return part && part === value;
 							}
 
+							// exec sql declare <name> [NO SCROLL | [ASENSITIVE|INSENSITIVE|SENSITIVE [STATIC|DYNAMIC]] SCROLL] cursor ...
+							if (pIs(parts[2], `DECLARE`) && tokens[3]?.type === `word`) {
+								const cursorOptions = [`NO`, `SCROLL`, `ASENSITIVE`, `INSENSITIVE`, `SENSITIVE`, `STATIC`, `DYNAMIC`];
+								const cursorAt = parts.indexOf(`CURSOR`, 4);
+
+								if (cursorAt >= 4 && parts.slice(4, cursorAt).every(part => cursorOptions.includes(part))) {
+									const cursor = new Declaration(`cursor`);
+									cursor.name = partsLower[3];
+									cursor.position = {
+										path: fileUri,
+										range: tokens[3].range
+									};
+									cursor.range = {
+										start: currentStmtStart.line,
+										end: lineNumber
+									};
+
+									scope.cursors.push(cursor);
+								}
+							}
+
 							if (tokens.length > 2 && !pIncludes(`FETCH`)) {
 								// insert into XX.XX
 								// delete from xx.xx
