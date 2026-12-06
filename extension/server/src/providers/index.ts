@@ -57,7 +57,7 @@ export function markParseDone(uri: string) {
  * Resolves once the parsed cache of the document matches its latest content,
  * or after `timeout` milliseconds, whichever comes first.
  */
-export function waitForParse(uri: string, timeout = 5000): Promise<void> {
+export function waitForParse(uri: string, timeout = 30000): Promise<void> {
 	const waiting = pendingParses[uri];
 	if (!waiting) return Promise.resolve();
 
