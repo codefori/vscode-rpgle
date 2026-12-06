@@ -931,6 +931,53 @@ test('linter6', async () => {
 	expect(errors[1].offset.end).to.equal(279);
 });
 
+test.each([`LF`, `CRLF`])(`StringLiteralDupe skips empty assignments in a loop (%s)`, async lineEnding => {
+	const lines = [
+		`**FREE`,
+		`ctl-opt main(example);`,
+		`dcl-proc example;`,
+		`  dcl-s a char(10);`,
+		`  dcl-s b char(10);`,
+		`  dcl-s c uns(10);`,
+		`  for c = 1 to 100;`,
+		`    a = '';`,
+		`    b = '';`,
+		`    a = 'sample';`,
+		`    b = 'sample';`,
+		`  endfor;`,
+		`end-proc;`
+	].join(lineEnding === `CRLF` ? `\r\n` : `\n`);
+
+	const cache = assertCache(await parser.getDocs(uri, lines, { ignoreCache: true }));
+	const { errors } = Linter.getErrors({ uri, content: lines }, { StringLiteralDupe: true }, cache);
+
+	expect(errors.map(({ type, offset }) => [type, offset.line])).toEqual([
+		[`StringLiteralDupe`, 9],
+		[`StringLiteralDupe`, 10]
+	]);
+
+	const { errors: blankErrors } = Linter.getErrors({ uri, content: lines }, {
+		StringLiteralDupe: true,
+		RequireBlankSpecial: true
+	}, cache);
+
+	expect(blankErrors.filter(error => error.type === `RequireBlankSpecial`).map(error => error.offset.line)).toEqual([7, 8]);
+});
+
+test.each([`' '`, `''''`])(`StringLiteralDupe still reports duplicates of %s`, literal => {
+	const lines = [
+		`**FREE`,
+		`dcl-s a char(10);`,
+		`dcl-s b char(10);`,
+		`a = ${literal};`,
+		`b = ${literal};`
+	].join(`\n`);
+	const { errors } = Linter.getErrors({ uri, content: lines }, { StringLiteralDupe: true });
+	const duplicateLines = errors.filter(error => error.type === `StringLiteralDupe`).map(error => error.offset.line);
+
+	expect([...new Set(duplicateLines)]).toEqual([3, 4]);
+});
+
 test('linter6_lf', async () => {
 	const lines = [
 		`**FREE`,
