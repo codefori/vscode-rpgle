@@ -178,6 +178,7 @@ test(`outline: SQL cursors are listed in their scope`, async () => {
 
   const c1 = find(symbols, `c1`);
   expect(c1.kind).toBe(SymbolKind.Operator);
+  expect(c1.detail).toBe(`cursor`);
   expect(c1.range.start.line).toBe(1);
   expect(c1.range.end.line).toBe(2);
 

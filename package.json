@@ -34,6 +34,14 @@
 	],
 	"main": "./out/extension",
 	"contributes": {
+		"configurationDefaults": {
+			"[rpgle]": {
+				"outline.collapseItems": "alwaysCollapse"
+			},
+			"[rpg]": {
+				"outline.collapseItems": "alwaysCollapse"
+			}
+		},
 		"configuration": {
 			"title": "RPGLE language tools",
 			"properties": {

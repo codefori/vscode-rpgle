@@ -1,6 +1,6 @@
 import { DocumentSymbol, DocumentSymbolParams, Range, SymbolKind } from 'vscode-languageserver';
 import { TextDocument } from 'vscode-languageserver-textdocument';
-import { documents, prettyKeywords, getParser } from '.';
+import { documents, prettyKeywords, getParser, waitForParse } from '.';
 import Cache from '../../../../language/models/cache';
 import Declaration from '../../../../language/models/declaration';
 import { createSqlBlockChecker } from '../../../../language/utils/sqlDetection';
@@ -9,6 +9,10 @@ import { describeType } from '../../../../language/models/typeDescription';
 export default async function documentSymbolProvider(handler: DocumentSymbolParams): Promise<DocumentSymbol[]> {
 	const document = documents.get(handler.textDocument.uri);
 	if (!document) return [];
+
+	// The Outline is not asked again when the parse of an edit completes, so wait for it
+	// rather than answering with the symbols of the previous content.
+	await waitForParse(document.uri);
 
 	const parser = getParser(document.uri);
 	const doc = await parser.getDocs(document.uri, document.getText());
@@ -285,7 +289,7 @@ export function getDocumentSymbols(document: Pick<TextDocument, `uri` | `getText
 				.filter(cursor => cursor.position && cursor.position.path === currentPath && validRange(cursor))
 				.map(def => DocumentSymbol.create(
 					def.name,
-					undefined,
+					`cursor`,
 					SymbolKind.Operator,
 					Range.create(def.range.start!, 0, def.range.end!, 0),
 					Range.create(def.position.range.line, 0, def.position.range.line, 0)
