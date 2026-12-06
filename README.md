@@ -62,3 +62,4 @@ Thanks so much to everyone [who has contributed](https://github.com/codefori/vsc
 - [@eric-simpson](https://github.com/eric-simpson)
 - [@bpmcpherson](https://github.com/bpmcpherson)
 - [@arora23saurabh](https://github.com/arora23saurabh)
+- [@cole-maxwell1](https://github.com/cole-maxwell1)
