@@ -9,7 +9,7 @@ import {
 	WorkspaceFolder,
 } from 'vscode-languageserver/node';
 
-import documentSymbolProvider from './providers/documentSymbols';
+import documentSymbolProvider, { setOutlineCodeBlocks } from './providers/documentSymbols';
 import { documents, getParser, markParseDone, markParsePending, opmParser, parser } from './providers';
 import definitionProvider from './providers/definition';
 import { URI } from 'vscode-uri';
@@ -121,12 +121,19 @@ connection.onInitialize((params: InitializeParams) => {
 connection.onInitialized(() => {
 	initializeLogLevel();
 
-	if (projectEnabled) {
-		let lastPreParseOnStartup: boolean | undefined;
-		let lastFileLimit: number | undefined;
+	connection.workspace.getConfiguration(`vscode-rpgle`)
+		.then(settings => setOutlineCodeBlocks(settings?.outlineCodeBlocks))
+		.catch(() => {});
 
-		connection.onDidChangeConfiguration(params => {
-			const settings = params.settings?.['vscode-rpgle'];
+	let lastPreParseOnStartup: boolean | undefined;
+	let lastFileLimit: number | undefined;
+
+	connection.onDidChangeConfiguration(params => {
+		const settings = params.settings?.['vscode-rpgle'];
+
+		setOutlineCodeBlocks(settings?.outlineCodeBlocks);
+
+		if (projectEnabled) {
 			const preParseOnStartup: boolean = settings?.enableLocalProjectPreparsing ?? true;
 			const fileLimit: number = settings?.localProjectPreparsingFileLimit ?? 1000;
 
@@ -136,8 +143,10 @@ connection.onInitialized(() => {
 				console.log(`Reloading workspace as local project preparsing settings changed.`);
 				Project.loadWorkspace();
 			}
-		});
+		}
+	});
 
+	if (projectEnabled) {
 		Project.initialise();
 	}
 

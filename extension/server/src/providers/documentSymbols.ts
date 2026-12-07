@@ -6,6 +6,21 @@ import Declaration from '../../../../language/models/declaration';
 import { createSqlBlockChecker } from '../../../../language/utils/sqlDetection';
 import { describeType } from '../../../../language/models/typeDescription';
 
+/**
+ * Which code blocks (IF, DOW, ...) the Outline lists: none, those of subprocedures,
+ * or those of subprocedures and of the main body.
+ */
+export type OutlineCodeBlocks = `off` | `procedures` | `always`;
+
+const DEFAULT_CODE_BLOCKS: OutlineCodeBlocks = `procedures`;
+
+/** The `vscode-rpgle.outlineCodeBlocks` setting */
+let outlineCodeBlocks: OutlineCodeBlocks = DEFAULT_CODE_BLOCKS;
+
+export function setOutlineCodeBlocks(value: unknown) {
+	outlineCodeBlocks = value === `off` || value === `procedures` || value === `always` ? value : DEFAULT_CODE_BLOCKS;
+}
+
 export default async function documentSymbolProvider(handler: DocumentSymbolParams): Promise<DocumentSymbol[]> {
 	const document = documents.get(handler.textDocument.uri);
 	if (!document) return [];
@@ -16,13 +31,19 @@ export default async function documentSymbolProvider(handler: DocumentSymbolPara
 
 	const parser = getParser(document.uri);
 	const doc = await parser.getDocs(document.uri, document.getText());
-	return doc ? getDocumentSymbols(document, doc) : [];
+	return doc ? getDocumentSymbols(document, doc, { codeBlocks: outlineCodeBlocks }) : [];
+}
+
+export interface DocumentSymbolOptions {
+	/** Which code blocks to list. Defaults to `procedures`. */
+	codeBlocks?: OutlineCodeBlocks;
 }
 
 /**
  * Builds the Outline symbols of `document` from its parsed `doc`.
  */
-export function getDocumentSymbols(document: Pick<TextDocument, `uri` | `getText` | `offsetAt`>, doc: Cache): DocumentSymbol[] {
+export function getDocumentSymbols(document: Pick<TextDocument, `uri` | `getText` | `offsetAt`>, doc: Cache, options: DocumentSymbolOptions = {}): DocumentSymbol[] {
+	const codeBlocks = options.codeBlocks ?? DEFAULT_CODE_BLOCKS;
 	const currentPath = document.uri;
 
 	const validRange = (def: Declaration) => {
@@ -81,6 +102,14 @@ export function getDocumentSymbols(document: Pick<TextDocument, `uri` | `getText
 		return sqlBlockChecker(document.offsetAt({ line, character }));
 	};
 
+	/**
+	 * The code area of a line. Outside `**free` sources, columns 1-5 (sequence/change marks) and
+	 * 81+ (comments) are not code: they are dropped, keeping the positions of the other columns.
+	 */
+	const codeOf = (line: string): string => {
+		return fullyFree ? line : ` `.repeat(Math.min(line.length, 5)) + line.substring(5, 80);
+	};
+
 	// Helper functions for detecting code blocks
 	const isCommentLine = (line: string): boolean => {
 		const trimmed = line.trim();
@@ -97,44 +126,69 @@ export function getDocumentSymbols(document: Pick<TextDocument, `uri` | `getText
 		return inString;
 	};
 
+	/** Whether `position` follows a `//` comment that is not inside a string */
+	const isInLineComment = (line: string, position: number): boolean => {
+		let commentAt = line.indexOf(`//`);
+		while (commentAt >= 0 && commentAt < position && isInString(line, commentAt)) {
+			commentAt = line.indexOf(`//`, commentAt + 2);
+		}
+		return commentAt >= 0 && commentAt < position;
+	};
+
 	const getCodeBlockSymbols = (startLine: number, endLine: number): DocumentSymbol[] => {
 		const blockSymbols: DocumentSymbol[] = [];
 		const blockPatterns = [
-			{ pattern: /\b(if|ifeq|ifne|ifgt|iflt|ifge|ifle)\s+(.+?)(?:;|$)/gi, kind: SymbolKind.Null },
+			// Directives first, so /IF, /ELSEIF and /ELSE are not taken for the IF, ELSEIF and ELSE opcodes
 			{ pattern: /\/(if)\b/gi, kind: SymbolKind.Null },
+			{ pattern: /\/(elseif)\b/gi, kind: SymbolKind.Null },
+			{ pattern: /\/(else)\b/gi, kind: SymbolKind.Null },
+			{ pattern: /\b(elseif)\s+(.+?)(?:;|$)/gi, kind: SymbolKind.Null },
+			{ pattern: /\b(else)\b/gi, kind: SymbolKind.Null },
+			// ON-ERROR with its optional status codes, ON-EXCP with its message IDs, ON-EXIT with its optional indicator
+			{ pattern: /\b(on-error|on-excp|on-exit)\b\s*(.*?)\s*(?:;|$)/gi, kind: SymbolKind.Null },
+			{ pattern: /\b(when-is|when-in)\s+(.+?)(?:;|$)/gi, kind: SymbolKind.Null },
+			{ pattern: /\b(when|wheneq|whenne|whengt|whenlt|whenge|whenle)\s+(.+?)(?:;|$)/gi, kind: SymbolKind.Null },
+			// OTHER is a valid variable name: only the whole statement (free) or the opcode (fixed) is the block
+			{ pattern: /(?<=^\s*|^.{5}[cC]\s+)(other)\s*(?:;|$)/gi, kind: SymbolKind.Null },
+			{ pattern: /\b(if|ifeq|ifne|ifgt|iflt|ifge|ifle)\s+(.+?)(?:;|$)/gi, kind: SymbolKind.Null },
 			{ pattern: /\b(dow|doweq|downe|dowgt|dowlt|dowge|dowle)\s+(.+?)(?:;|$)/gi, kind: SymbolKind.Null },
 			{ pattern: /\b(dou|doueq|doune|dougt|doult|douge|doule)\s+(.+?)(?:;|$)/gi, kind: SymbolKind.Null },
 			{ pattern: /\b(do)\s+(.+?)(?:;|$)/gi, kind: SymbolKind.Null },
 			{ pattern: /\b(for|for-each)\s+(.+?)(?:;|$)/gi, kind: SymbolKind.Null },
-			{ pattern: /\b(select)\b/gi, kind: SymbolKind.Null },
+			// SELECT with its optional operand (SELECT x; WHEN-IS ...)
+			{ pattern: /\b(select)\b\s*(.*?)\s*(?:;|$)/gi, kind: SymbolKind.Null },
 			{ pattern: /\b(monitor)\b/gi, kind: SymbolKind.Null },
 			{ pattern: /\b(casxx|caseq|casne|casgt|caslt|casge|casle)\s+(.+?)(?:;|$)/gi, kind: SymbolKind.Null },
 		];
 
 		for (let lineNum = startLine; lineNum <= endLine && lineNum < textLines.length; lineNum++) {
-			const line = textLines[lineNum];
+			const line = codeOf(textLines[lineNum]);
 
 			if (isCommentLine(line)) continue;
+			if (!fullyFree && line.length > 6 && [`*`, `+`].includes(line[6])) {
+				// Fixed-format comment or SQL continuation
+				continue;
+			}
 
 			for (const { pattern, kind } of blockPatterns) {
 				pattern.lastIndex = 0;
 				const match = pattern.exec(line);
 
 				if (match) {
-					if (isInString(line, match.index)) continue;
+					if (isInString(line, match.index) || isInLineComment(line, match.index)) continue;
 
 					const keyword = match[1].toLowerCase();
+					// Check if this is a directive (starts with /)
+					const isDirective = match[0].startsWith('/');
 
-					// Skip SELECT and FOR (e.g. DECLARE ... CURSOR FOR, FOR UPDATE) if they are inside an SQL block
-					if ((keyword === 'select' || keyword === 'for') && isInSql(lineNum, match.index)) {
+					// Skip SELECT, FOR (e.g. DECLARE ... CURSOR FOR, FOR UPDATE), WHEN and ELSE (CASE WHEN ... ELSE) if they are inside an SQL block
+					if ([`select`, `for`, `when`, `else`, `elseif`].includes(keyword) && !isDirective && isInSql(lineNum, match.index)) {
 						continue;
 					}
 
 					const name = match[2] || '';
 
 					// Build display name
-					// Check if this is a directive (starts with /)
-					const isDirective = match[0].startsWith('/');
 					let displayName = isDirective ? `/${keyword.toUpperCase()}` : keyword.toUpperCase();
 
 					if (name) {
@@ -176,7 +230,7 @@ export function getDocumentSymbols(document: Pick<TextDocument, `uri` | `getText
 		const calls: DocumentSymbol[] = [];
 
 		for (let lineNum = startLine; lineNum <= endLine && lineNum < textLines.length; lineNum++) {
-			const line = textLines[lineNum];
+			const line = codeOf(textLines[lineNum]);
 			const found: { opcode: string, target: string }[] = [];
 
 			if (!fullyFree && line.length > 6 && [`*`, `/`, `+`].includes(line[6])) {
@@ -246,8 +300,9 @@ export function getDocumentSymbols(document: Pick<TextDocument, `uri` | `getText
 					procDef.children.push(...getScopeVars(proc.scope));
 
 					// Add code block symbols (IF, DOW, FOR, etc.) as children
-					const blockSymbols = getCodeBlockSymbols(proc.range.start!, proc.range.end!);
-					procDef.children.push(...blockSymbols);
+					if (codeBlocks !== `off`) {
+						procDef.children.push(...getCodeBlockSymbols(proc.range.start!, proc.range.end!));
+					}
 				}
 
 				currentScopeDefs.push(procDef);
@@ -404,5 +459,28 @@ export function getDocumentSymbols(document: Pick<TextDocument, `uri` | `getText
 		return currentScopeDefs;
 	};
 
-	return getScopeVars(doc);
+	/**
+	 * Returns the code blocks of the main body: the lines outside procedures and subroutines,
+	 * which list their own content.
+	 */
+	const getMainBodyBlockSymbols = (): DocumentSymbol[] => {
+		const owned = [...doc.procedures, ...doc.subroutines]
+			.filter(def => def.position && def.position.path === currentPath && validRange(def))
+			.map(def => ({ start: def.range.start!, end: def.range.end! }))
+			.sort((a, b) => a.start - b.start);
+
+		const blocks: DocumentSymbol[] = [];
+		let line = 0;
+		for (const range of owned) {
+			if (range.start > line) {
+				blocks.push(...getCodeBlockSymbols(line, range.start - 1));
+			}
+			line = Math.max(line, range.end + 1);
+		}
+		blocks.push(...getCodeBlockSymbols(line, textLines.length - 1));
+
+		return blocks;
+	};
+
+	return codeBlocks === `always` ? [...getScopeVars(doc), ...getMainBodyBlockSymbols()] : getScopeVars(doc);
 }

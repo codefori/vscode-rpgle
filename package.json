@@ -80,6 +80,21 @@
 					"minimum": 0,
 					"description": "Maximum document size, in lines, for which bracket/block highlighting, mismatch detection and jump-to-matching-block run. Larger members are skipped to keep the editor responsive. Set to 0 to disable the limit."
 				},
+				"vscode-rpgle.outlineCodeBlocks": {
+					"type": "string",
+					"default": "procedures",
+					"enum": [
+						"off",
+						"procedures",
+						"always"
+					],
+					"enumDescriptions": [
+						"Do not show code blocks in the Outline",
+						"Show the code blocks of subprocedures (default)",
+						"Show the code blocks of subprocedures and of the main body"
+					],
+					"description": "Which code blocks (IF, ELSEIF, ELSE, FOR, DOW, DOU, SELECT, WHEN, OTHER, MONITOR, ON-ERROR, ON-EXIT, ...) to show in the Outline."
+				},
 				"vscode-rpgle.fieldMetadataProvider": {
 					"type": "string",
 					"default": "CL",

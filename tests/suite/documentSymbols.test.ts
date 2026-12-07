@@ -1,6 +1,6 @@
 import { expect, test } from 'vitest';
 import Parser from '../../language/ile/parser';
-import { getDocumentSymbols } from '../../extension/server/src/providers/documentSymbols';
+import { getDocumentSymbols, DocumentSymbolOptions } from '../../extension/server/src/providers/documentSymbols';
 import { assertCache } from '../utils';
 
 type DocumentSymbol = ReturnType<typeof getDocumentSymbols>[number];
@@ -20,7 +20,7 @@ const includes: Record<string, string[]> = {
   ],
 };
 
-async function outline(lines: string[]): Promise<DocumentSymbol[]> {
+async function outline(lines: string[], options?: DocumentSymbolOptions): Promise<DocumentSymbol[]> {
   const parser = new Parser();
   parser.setIncludeFileFetch(async (_base, name) => ({
     found: includes[name] !== undefined,
@@ -36,7 +36,7 @@ async function outline(lines: string[]): Promise<DocumentSymbol[]> {
     offsetAt: ({ line, character }: { line: number, character: number }) =>
       lines.slice(0, line).reduce((offset, text) => offset + text.length + 1, 0) + character,
   };
-  return getDocumentSymbols(document, cache);
+  return getDocumentSymbols(document, cache, options);
 }
 
 function find(symbols: DocumentSymbol[] | undefined, name: string): DocumentSymbol {
@@ -280,4 +280,168 @@ test(`outline: LIKE definitions show the data type they resolve to`, async () =>
   const example = find(symbols, `example`);
   expect(find(example.children, `parm`).detail).toBe(`like(longer) const → char(12)`);
   expect(find(example.children, `local`).detail).toBe(`like(info.code) → char(10)`);
+});
+
+test(`outline: procedures list ELSEIF and ELSE blocks`, async () => {
+  const symbols = await outline([
+    `**free`,
+    `dcl-proc example;`,
+    `  dcl-s num int(10);`,
+    `  dcl-s elsewhere int(10);`,
+    `  if num = 1;`,
+    `    elsewhere = 1;`,
+    `  elseif num = 2;`,
+    `    dsply 'else';`,
+    `  else;`,
+    `    exec sql select case when 1 = 1 then 1 else 2 end into :num from sysibm.sysdummy1;`,
+    `  endif;`,
+    `/if defined(TEST)`,
+    `/elseif defined(PROD)`,
+    `/else`,
+    `/endif`,
+    `end-proc;`,
+  ]);
+
+  const blocks = find(symbols, `example`).children!
+    .filter(child => /^\/?(IF|ELSEIF|ELSE)\b/.test(child.name))
+    .map(child => `${child.range.start.line}: ${child.name}`);
+
+  expect(blocks).toEqual([
+    `4: IF num = 1`,
+    `6: ELSEIF num = 2`,
+    `8: ELSE`,
+    `11: /IF defined(TEST)`,
+    `12: /ELSEIF defined(PROD)`,
+    `13: /ELSE`,
+  ]);
+});
+
+test(`outline: main body lists its code blocks, not those of procedures and subroutines`, async () => {
+  const symbols = await outline([
+    `**free`,
+    `dcl-s num int(10);`,
+    `if num = 0; // if in a comment`,
+    `  exsr Sub;`,
+    `else;`,
+    `  dsply 'if in a string';`,
+    `endif;`,
+    `// dow commented`,
+    `begsr Sub;`,
+    `  if num = 1;`,
+    `  endif;`,
+    `endsr;`,
+    `dcl-proc example;`,
+    `  for num = 1 to 10;`,
+    `  endfor;`,
+    `end-proc;`,
+    `dow num < 5;`,
+    `enddo;`,
+  ], { codeBlocks: `always` });
+
+  const blocks = symbols
+    .filter(symbol => /^(IF|ELSE|DOW|FOR)\b/.test(symbol.name))
+    .map(symbol => `${symbol.range.start.line}: ${symbol.name}`);
+
+  expect(blocks).toEqual([`2: IF num = 0`, `4: ELSE`, `16: DOW num < 5`]);
+  expect(find(find(symbols, `example`).children, `FOR num = 1 to 10`)).toBeDefined();
+});
+
+test(`outline: main body code blocks in fixed format`, async () => {
+  // Columns 1-5 and 81+ are comments: pad the code to column 80 before adding one
+  const withComment = (code: string, comment: string) => code.padEnd(80) + comment;
+
+  const symbols = await outline([
+    `     C     A             IFEQ      B`,
+    `     C*    A             IFEQ      C`,
+    withComment(`ELSE C                   EVAL      A = B`, `if A is B`),
+    `     C                   ELSE`,
+    `     C                   ENDIF`,
+    `     C                   SELECT`,
+    `     C     A             WHENEQ    'X'`,
+    `     C                   OTHER`,
+    `     C                   ENDSL`,
+    `      /free`,
+    withComment(`DOW         a = b;`, `else do this; exsr NOTCALLED;`),
+    `      /end-free`,
+  ], { codeBlocks: `always` });
+
+  expect(symbols.map(symbol => `${symbol.range.start.line}: ${symbol.name}`)).toEqual([`0: IFEQ B`, `3: ELSE`, `5: SELECT`, `6: WHENEQ 'X'`, `7: OTHER`]);
+});
+
+test(`outline: fixed-format comment columns do not hold subroutine calls`, async () => {
+  const symbols = await outline([
+    `     C     MAIN          BEGSR`,
+    `      /free`,
+    `        a = b;`.padEnd(80) + `exsr COMMENTED;`,
+    `        exsr CALLED;`,
+    `      /end-free`,
+    `     C                   ENDSR`,
+    `     C     CALLED        BEGSR`,
+    `     C                   ENDSR`,
+  ]);
+
+  expect(find(symbols, `MAIN`).children?.map(child => child.name)).toEqual([`EXSR CALLED`]);
+});
+
+const codeBlockSource = [
+  `**free`,
+  `dcl-s num int(10);`,
+  `if num = 0;`,
+  `elseif num = 1;`,
+  `else;`,
+  `endif;`,
+  `dcl-proc example;`,
+  `  if num = 0;`,
+  `  elseif num = 1;`,
+  `  else;`,
+  `  endif;`,
+  `  for num = 1 to 10;`,
+  `  endfor;`,
+  `  dow num < 5;`,
+  `  enddo;`,
+  `  dou num > 5;`,
+  `  enddo;`,
+  `  select;`,
+  `    when num = 1;`,
+  `      num = other;`,
+  `    other;`,
+  `  endsl;`,
+  `  select num;`,
+  `    when-is 1;`,
+  `    when-in %list(2 : 3);`,
+  `  endsl;`,
+  `  exec sql set :num = case when :num = 1 then 2 else 3 end;`,
+  `  monitor;`,
+  `  on-excp 'CPF1234' : 'CPF5678';`,
+  `  on-error 1211 : *file;`,
+  `  on-error;`,
+  `  endmon;`,
+  `on-exit isAbnormal;`,
+  `end-proc;`,
+];
+
+const procedureBlocks = [`IF num = 0`, `ELSEIF num = 1`, `ELSE`, `FOR num = 1 to 10`, `DOW num < 5`, `DOU num > 5`, `SELECT`, `WHEN num = 1`, `OTHER`,
+  `SELECT num`, `WHEN-IS 1`, `WHEN-IN %list(2 : 3)`,
+  `MONITOR`, `ON-EXCP 'CPF1234' : 'CPF5678'`, `ON-ERROR 1211 : *file`, `ON-ERROR`, `ON-EXIT isAbnormal`,
+];
+
+test(`outline: code blocks are off`, async () => {
+  const symbols = await outline(codeBlockSource, { codeBlocks: `off` });
+
+  expect(symbols.map(symbol => symbol.name)).toEqual([`example`, `num`]);
+  expect(find(symbols, `example`).children).toEqual([]);
+});
+
+test(`outline: code blocks of subprocedures only (default)`, async () => {
+  const symbols = await outline(codeBlockSource);
+
+  expect(symbols.map(symbol => symbol.name)).toEqual([`example`, `num`]);
+  expect(find(symbols, `example`).children!.map(child => child.name)).toEqual(procedureBlocks);
+});
+
+test(`outline: code blocks of subprocedures and main body`, async () => {
+  const symbols = await outline(codeBlockSource, { codeBlocks: `always` });
+
+  expect(symbols.map(symbol => symbol.name)).toEqual([`example`, `num`, `IF num = 0`, `ELSEIF num = 1`, `ELSE`]);
+  expect(find(symbols, `example`).children!.map(child => child.name)).toEqual(procedureBlocks);
 });
