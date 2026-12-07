@@ -376,10 +376,14 @@ export function getDocumentSymbols(document: Pick<TextDocument, `uri` | `getText
 		scope.inputs
 			.filter(input => input.position && input.position.path === currentPath && validRange(input))
 			.forEach(input => {
+				// VS Code has no "record format" kind: Struct matches F-spec record formats.
+				const inputDetail = input.keyword.type === `external` ? `external format`
+					: input.keyword.type === `program` ? `program described`
+					: prettyKeywords(input.keyword);
 				const inputSymbol = DocumentSymbol.create(
 					input.name,
-					prettyKeywords(input.keyword),
-					SymbolKind.Interface,
+					inputDetail,
+					SymbolKind.Struct,
 					Range.create(input.range.start!, 0, input.range.end!, 0),
 					Range.create(input.range.start!, 0, input.range.end!, 0)
 				);
