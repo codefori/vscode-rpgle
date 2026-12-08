@@ -1,15 +1,13 @@
 import { ConnectionConfig, IBMiMember } from "@halcyontech/vscode-ibmi-types";
-import IBMi from "@halcyontech/vscode-ibmi-types/api/IBMi";
 import { commands, Definition, DocumentSymbol, languages, Location, ProgressLocation, Range, SymbolInformation, SymbolKind, TextDocument, Uri, window, workspace } from "vscode";
-import { getInstance } from "../base";
-import { rpgleSqlJob } from "../../../../language/components/dedicatedSqlJob";
+import { getRpgleSqlJob, RpgleSqlJob } from "../../../../language/components/dedicatedSqlJob";
 
 export function getServerSymbolProvider() {
 	let latestFetch: ExportInfo[] | undefined;
 
 	return languages.registerWorkspaceSymbolProvider({
 		provideWorkspaceSymbols: async (query, token): Promise<SymbolInformation[]> => {
-			const instance = getInstance();
+			const sqlJob = getRpgleSqlJob();
 			const editor = window.activeTextEditor;
 
 			// Since this is a members only resolve.
@@ -17,8 +15,8 @@ export function getServerSymbolProvider() {
 				return doc.uri.scheme === `member` && doc.languageId === `rpgle`;
 			}
 
-			if (instance && instance.getConnection()) {
-				const connection = instance.getConnection();
+			if (sqlJob) {
+				const { connection } = sqlJob;
 				const config = connection.getConfig();
 
 				let member: IBMiMember | undefined;
@@ -31,7 +29,7 @@ export function getServerSymbolProvider() {
 				const libraryList = getLibraryList(config, member);
 
 				if (query.length === 0 || !latestFetch) {
-					latestFetch = await binderLookup(connection, libraryList, { generic: query });
+					latestFetch = await binderLookup(sqlJob, libraryList, { generic: query });
 				}
 
 				return latestFetch.map(e => {
@@ -67,10 +65,10 @@ export function getServerSymbolProvider() {
 export function getServerImplementationProvider() {
 	return languages.registerImplementationProvider({ language: `rpgle`, scheme: `member` }, {
 		async provideImplementation(document, position, token): Promise<Definition | undefined> {
-			const instance = getInstance();
-			const connection = instance?.getConnection();
+			const sqlJob = getRpgleSqlJob();
 
-			if (connection) {
+			if (sqlJob) {
+				const { connection } = sqlJob;
 				const word = document.getText(document.getWordRangeAtPosition(position));
 				const config = connection.getConfig();
 
@@ -79,7 +77,7 @@ export function getServerImplementationProvider() {
 
 				const libraryList = getLibraryList(config, member);
 
-				const exports = await binderLookup(connection, libraryList, { specific: word });
+				const exports = await binderLookup(sqlJob, libraryList, { specific: word });
 
 				if (exports.length) {
 					const exportsInLibraryListOrder = libraryList.map(lib => exports.find(e => e.sourceLibrary === lib)).filter(e => e) as ExportInfo[];
@@ -151,7 +149,7 @@ interface ExportInfo {
 	assumedUri: Uri;
 }
 
-async function binderLookup(connection: IBMi, libraryList: string[], filter: { specific?: string, generic?: string } = {}) {
+async function binderLookup(sqlJob: RpgleSqlJob, libraryList: string[], filter: { specific?: string, generic?: string } = {}) {
 	let symbolClause = ``;
 
 	if (filter.generic) {
@@ -189,7 +187,7 @@ async function binderLookup(connection: IBMi, libraryList: string[], filter: { s
 	let exports: ExportInfo[] = [];
 
 	try {
-		const results = await rpgleSqlJob.runSQL(connection, statement);
+		const results = await sqlJob.runSQL(statement);
 
 		exports = results.map((r): ExportInfo => {
 			return {

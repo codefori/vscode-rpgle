@@ -6,228 +6,173 @@
  * outfiles in it and queueing behind whatever the core was running. This job is started
  * lazily through the core's Mapepire component and is used only by this extension.
  *
- * When the job can't be started (no Mapepire component, no Java, an older Code for IBM i...)
- * every call falls back to the core's runSQL/runCL, so lookups keep working as before.
+ * One {@link RpgleSqlJob} exists per connection: it is opened when Code for IBM i connects
+ * and closed when it disconnects.
  */
 
 import type IBMi from '@halcyontech/vscode-ibmi-types/api/IBMi';
+import type { Mapepire } from '@halcyontech/vscode-ibmi-types/api/components/mapepire';
+import type { BindingValue, CLCommandResult, CLMessage, SQLJob } from '@ibm/mapepire-js';
 import { logInfo, logWarn } from './logger';
-
-/** What a SQL lookup needs: Code for IBM i's connection satisfies it too. */
-export interface SqlRunner {
-	runSQL(statement: string): Promise<any[]>;
-}
-
-export interface CLMessage {
-	id?: string;
-	text?: string;
-}
-
-export interface CLRunResult {
-	success: boolean;
-	data: CLMessage[];
-}
-
-/** The subset of mapepire-js' SQLJob used here (mapepire-js isn't a dependency of this extension). */
-export interface MapepireJob {
-	/** IBM i job name (number/user/name), known once connected. */
-	id?: string;
-	query<T>(sql: string): {
-		execute(rowsToFetch?: number): Promise<{ success: boolean; has_results: boolean; data: T[] }>;
-		close(): unknown;
-	};
-	clcommand(command: string): Promise<{ success: boolean; data: any[] }>;
-	getStatus(): string;
-	close(): Promise<void>;
-}
-
-/** runCL exists in Code for IBM i, but not in the vscode-ibmi-types version this extension builds against. */
-type ConnectionWithCL = IBMi & {
-	runCL(command: string, throughSQL?: boolean): Promise<{ success: boolean; data?: any[] }>;
-};
-
-interface MapepireComponent {
-	newJob(connection: IBMi, options?: { application?: string }): Promise<MapepireJob>;
-}
 
 const MAPEPIRE_ID = `mapepire`;
 const APPLICATION = `vscode-rpgle`;
-const MAX_ROWS = 99999;
+/** Java's Integer.MAX_VALUE, the most rows Mapepire can fetch at once. */
+const MAX_ROWS = 2147483647;
 
-function libraryListSignature(connection: IBMi): { currentLibrary: string; libraryList: string[]; key: string } {
-	const config = connection.getConfig();
-	const currentLibrary = /^\*CURLIB$/i.test(config.currentLibrary || ``) ? `` : (config.currentLibrary || ``);
-	const libraryList = [...new Set(config.libraryList || [])];
-	return { currentLibrary, libraryList, key: `${currentLibrary}|${libraryList.join(`,`)}` };
-}
-
-/** Mapepire < 2.5 returns raw joblog rows for CL commands, newer servers return id/text. */
-function toCLMessages(data: any[] | undefined): CLMessage[] {
-	return (data || []).map(message => ({
-		id: message.id ?? message.MESSAGE_ID,
-		text: message.text ?? message.MESSAGE_TEXT,
-	}));
+/** A system name as an SQL delimited identifier: keeps $, # and @ intact. */
+function sqlName(name: string): string {
+	return `"${name.toUpperCase()}"`;
 }
 
 export function formatCLMessages(messages: CLMessage[] | undefined): string {
 	return (messages || []).map(message => `${message.id}: ${message.text}`).join(`; `) || `no messages`;
 }
 
-export class DedicatedSqlJob {
-	private job: MapepireJob | undefined;
-	private jobConnection: IBMi | undefined;
-	private starting: Promise<MapepireJob | undefined> | undefined;
-	/** Connection the job could not be started for: don't retry on every lookup. */
-	private unavailableFor: IBMi | undefined;
+/** An IBM i connection together with vscode-rpgle's own SQL job on it. */
+export class RpgleSqlJob {
+	private job: SQLJob | undefined;
+	/** Resolves to the job, or keeps the start failure so lookups don't retry it every time. */
+	private jobPromise: Promise<SQLJob> | undefined;
+	private closed = false;
 	private appliedLibraryList: string | undefined;
-	private generation = 0;
+	/** SRCDTA CCSID by LIBRARY/FILE. */
+	private readonly sourceCcsids = new Map<string, Promise<number>>();
+	private aliasCount = 0;
 
-	/**
-	 * Returns the dedicated job for this connection, starting it if needed.
-	 * Undefined means the caller should use the core's SQL job.
-	 */
-	async getJob(connection: IBMi): Promise<MapepireJob | undefined> {
-		if (this.jobConnection && this.jobConnection !== connection) {
-			await this.reset();
+	constructor(readonly connection: IBMi) { }
+
+	/** Returns the dedicated job, starting it if needed. Rejects when it can't be started. */
+	async getJob(): Promise<SQLJob> {
+		if (this.closed) {
+			throw new Error(`the vscode-rpgle SQL job is closed`);
 		}
 
-		if (this.job && this.job.getStatus() !== `ended`) {
-			return this.job;
-		}
-
-		if (this.job) {
+		if (this.job?.getStatus() === `ended`) {
 			logWarn(`[vscode-rpgle] Dedicated SQL job has ended, starting a new one.`);
 			this.job = undefined;
+			this.jobPromise = undefined;
 			this.appliedLibraryList = undefined;
 		}
 
-		if (this.unavailableFor === connection) {
-			return undefined;
-		}
-
-		if (!this.starting) {
-			this.jobConnection = connection;
-			this.starting = this.start(connection, this.generation).finally(() => {
-				this.starting = undefined;
-			});
-		}
-
-		return this.starting;
+		this.jobPromise ??= this.start();
+		return this.jobPromise;
 	}
 
-	private async start(connection: IBMi, generation: number): Promise<MapepireJob | undefined> {
+	private async start(): Promise<SQLJob> {
 		const startedAt = Date.now();
 		try {
-			const mapepire = await connection.getComponent<any>(MAPEPIRE_ID) as MapepireComponent | undefined;
-			if (!mapepire || typeof mapepire.newJob !== `function`) {
+			const mapepire = await this.connection.getComponent<Mapepire>(MAPEPIRE_ID);
+			if (!mapepire) {
 				throw new Error(`the Mapepire component is not available`);
 			}
 
-			const job = await mapepire.newJob(connection, { application: APPLICATION });
+			const job = await mapepire.newJob(this.connection, { application: APPLICATION });
 
-			if (generation !== this.generation) {
-				// reset() ran while the job was starting (reconnect or deactivation).
+			if (this.closed) {
+				// Disconnected while the job was starting.
 				await job.close().catch(() => { });
-				return undefined;
+				throw new Error(`the vscode-rpgle SQL job is closed`);
 			}
 
 			this.job = job;
 			logInfo(`[vscode-rpgle] Dedicated SQL job ${job.id || `(unknown id)`} started in ${Date.now() - startedAt} ms.`);
 			return job;
 		} catch (error) {
-			if (generation === this.generation) {
-				this.unavailableFor = connection;
-			}
-			logWarn(`[vscode-rpgle] Dedicated SQL job unavailable, using the Code for IBM i SQL job instead: ${error}`);
-			return undefined;
+			logWarn(`[vscode-rpgle] Dedicated SQL job could not be started: ${error}`);
+			throw error;
 		}
 	}
 
-	async runSQL(connection: IBMi, statement: string): Promise<any[]> {
-		const job = await this.getJob(connection);
-		if (!job) {
-			return connection.runSQL(statement);
-		}
-
-		const query = job.query<any>(statement);
+	async runSQL(statement: string, parameters?: BindingValue[]): Promise<any[]> {
+		const job = await this.getJob();
+		const query = job.query<any>(statement, { parameters });
 		try {
 			const result = await query.execute(MAX_ROWS);
 			return result.has_results ? result.data : [];
 		} finally {
-			Promise.resolve(query.close()).catch(() => { });
+			query.close().catch(() => { });
 		}
 	}
 
-	async runCL(connection: IBMi, command: string): Promise<CLRunResult> {
-		const job = await this.getJob(connection);
-		if (!job) {
-			const result = await (connection as ConnectionWithCL).runCL(command, true);
-			return { success: result.success, data: toCLMessages(result.data) };
-		}
-
-		const result = await job.clcommand(command);
-		return { success: result.success, data: toCLMessages(result.data) };
+	async runCL(command: string): Promise<CLCommandResult> {
+		const job = await this.getJob();
+		return job.clcommand(command);
 	}
 
-	/**
-	 * Gives the job the connection's library list so *LIBL lookups find the user's libraries.
-	 * The dedicated job only needs a CHGLIBL when the list changes; the core job is shared,
-	 * so in the fallback the list is applied every time.
-	 */
-	async applyLibraryList(connection: IBMi): Promise<void> {
-		const { currentLibrary, libraryList, key } = libraryListSignature(connection);
-		const job = await this.getJob(connection);
+	/** Gives the job the connection's library list, when it changed, so *LIBL lookups find the user's libraries. */
+	async applyLibraryList(): Promise<void> {
+		const config = this.connection.getConfig();
+		const currentLibrary = /^\*CURLIB$/i.test(config.currentLibrary || ``) ? `` : (config.currentLibrary || ``);
+		const libraryList = [...new Set(config.libraryList || [])];
+		const key = `${currentLibrary}|${libraryList.join(`,`)}`;
 
-		if (job && this.appliedLibraryList === key) {
+		const job = await this.getJob();
+		if (this.appliedLibraryList === key) {
 			return;
 		}
 
-		const result = await this.runCL(
-			connection,
+		const result = await job.clcommand(
 			`QSYS/CHGLIBL CURLIB(${currentLibrary || `*CRTDFT`}) LIBL(${libraryList.length ? libraryList.join(` `) : `*NONE`})`
 		);
 
 		if (!result.success) {
 			logWarn(`[vscode-rpgle] CHGLIBL failed in the SQL job, *LIBL lookups may miss libraries: ${formatCLMessages(result.data)}`);
-			return;
-		}
-
-		if (job && this.job === job) {
+		} else if (this.job === job) {
 			this.appliedLibraryList = key;
 		}
 	}
 
 	/**
-	 * Describes the job lookups run in for this connection, for logging: `rpgle:<job>` for the
-	 * dedicated job, `core:<job>` for the Code for IBM i fallback. Doesn't start a job.
+	 * Reads a source member in this job, one row per line. Code for IBM i would copy it to a
+	 * stream file and download it, keeping its own job busy for every /COPY being resolved.
 	 */
-	describeJob(connection: IBMi): string {
-		if (this.job && this.jobConnection === connection && this.job.getStatus() !== `ended`) {
-			return `rpgle:${this.job.id || `unknown`}`;
-		}
+	async getMemberContent(library: string, file: string, member: string): Promise<string> {
+		const fileCcsid = await this.getSourceCcsid(library, file);
+		// Like CPYTOSTMF DBFCCSID(...) in Code for IBM i: the configured source file CCSID wins,
+		// and untagged (65535) data is read as the job CCSID.
+		const dataCcsid = Number(this.connection.getConfig().sourceFileCCSID) || (fileCcsid === 65535 ? this.connection.getCcsids().runtimeCcsid : 0);
+		const line = dataCcsid ? `cast(cast(SRCDTA as varchar(32740) for bit data) as varchar(32740) ccsid ${dataCcsid})` : `SRCDTA`;
 
-		if (this.starting && this.jobConnection === connection) {
-			return `rpgle:starting`;
+		const alias = `QTEMP.VSCODE_RPGLE_MBR${++this.aliasCount}`;
+		await this.runSQL(`create or replace alias ${alias} for ${sqlName(library)}.${sqlName(file)} (${sqlName(member)})`);
+		try {
+			const rows = await this.runSQL(`select rtrim(${line}) as LINE from ${alias} as A order by rrn(A)`);
+			return rows.map(row => row.LINE).join(`\n`);
+		} finally {
+			this.runSQL(`drop alias ${alias}`).catch(() => { });
 		}
-
-		return `core:${connection.getSqlJobId?.() || `unknown`}`;
 	}
 
-	/** Binds the job to a connection, for helpers that take a {@link SqlRunner}. */
-	runnerFor(connection: IBMi): SqlRunner {
-		return { runSQL: statement => this.runSQL(connection, statement) };
+	private getSourceCcsid(library: string, file: string): Promise<number> {
+		const key = `${library}/${file}`.toUpperCase();
+		let ccsid = this.sourceCcsids.get(key);
+		if (!ccsid) {
+			ccsid = this.runSQL(
+				`select CCSID from QSYS2.SYSCOLUMNS where SYSTEM_TABLE_SCHEMA = ? and SYSTEM_TABLE_NAME = ? and SYSTEM_COLUMN_NAME = 'SRCDTA'`,
+				[library.toUpperCase(), file.toUpperCase()]
+			).then(([row]) => {
+				if (!row) {
+					throw new Error(`${key} is not a source file`);
+				}
+				return Number(row.CCSID);
+			});
+			ccsid.catch(() => this.sourceCcsids.delete(key));
+			this.sourceCcsids.set(key, ccsid);
+		}
+		return ccsid;
 	}
 
-	/** Closes the job. The next lookup starts a new one. */
-	async reset(): Promise<void> {
-		this.generation++;
+	/** The IBM i job name of the dedicated job, for logging. Doesn't start a job. */
+	getJobId(): string | undefined {
+		return this.job?.id;
+	}
+
+	/** Ends the job. The instance can't be used afterwards. */
+	async close(): Promise<void> {
+		this.closed = true;
 		const job = this.job;
-
 		this.job = undefined;
-		this.jobConnection = undefined;
-		this.starting = undefined;
-		this.unavailableFor = undefined;
-		this.appliedLibraryList = undefined;
 
 		if (job && job.getStatus() !== `ended`) {
 			try {
@@ -239,4 +184,24 @@ export class DedicatedSqlJob {
 	}
 }
 
-export const rpgleSqlJob = new DedicatedSqlJob();
+let current: RpgleSqlJob | undefined;
+
+/** The connection and SQL job to run lookups with, undefined when not connected. */
+export function getRpgleSqlJob(): RpgleSqlJob | undefined {
+	return current;
+}
+
+/** Called when Code for IBM i connects: binds a new SQL job to the connection. */
+export async function openRpgleSqlJob(connection: IBMi): Promise<RpgleSqlJob> {
+	const previous = current;
+	current = new RpgleSqlJob(connection);
+	await previous?.close();
+	return current;
+}
+
+/** Called when Code for IBM i disconnects, or the extension deactivates. */
+export async function closeRpgleSqlJob(): Promise<void> {
+	const sqlJob = current;
+	current = undefined;
+	await sqlJob?.close();
+}

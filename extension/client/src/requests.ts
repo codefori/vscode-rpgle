@@ -8,7 +8,7 @@ import { queryFieldList, convertFieldListToDspffdFormat } from '../../../languag
 import { logError, logInfo, logWarn } from '../../../language/components/logger';
 import { shouldUseCachedTableMetadata, TableCacheEntry } from '../../../language/utils/tableCache';
 import { pruneOldest } from '../../../language/utils/pruneOldest';
-import { formatCLMessages, rpgleSqlJob } from '../../../language/components/dedicatedSqlJob';
+import { formatCLMessages, getRpgleSqlJob } from '../../../language/components/dedicatedSqlJob';
 
 const TABLE_CACHE_TTL = 30 * 60 * 1000;
 const TABLE_CACHE_LIMIT = 250;
@@ -140,6 +140,22 @@ export function buildRequestHandlers(client: LanguageClient) {
 	client.onRequest("getFile", async (stringUri: string): Promise<string | undefined> => {
 		// Always assumes URI is valid. Use getUri first
 		const uri = Uri.parse(stringUri);
+		const sqlJob = getRpgleSqlJob();
+		const isOpen = workspace.textDocuments.some(doc => doc.uri.toString() === uri.toString());
+
+		// Read /COPY members in our own SQL job instead of having Code for IBM i download each one.
+		// Open members keep their unsaved changes; iASP members and CCSID conversion stay with Code for IBM i.
+		if (uri.scheme === `member` && sqlJob && !isOpen && !sqlJob.connection.getConfig().ccsidConversionEnabled) {
+			try {
+				const member = sqlJob.connection.parserMemberPath(uri.path);
+				if (!member.asp) {
+					return await sqlJob.getMemberContent(member.library, member.file, member.name);
+				}
+			} catch (error) {
+				logWarn(`[vscode-rpgle] Could not read ${uri.path} in the SQL job, asking Code for IBM i: ${error}`);
+			}
+		}
+
 		try {
 			const doc = await workspace.openTextDocument(uri);
 
@@ -230,91 +246,88 @@ export function buildRequestHandlers(client: LanguageClient) {
 
 		const fetchPromise = (async () => {
 			const startedAt = Date.now();
-			const instance = getInstance();
+			const sqlJob = getRpgleSqlJob();
 
-			if (instance) {
-				const connection = instance.getConnection();
-				if (connection) {
-					const parts = parseTableName(table);
+			if (sqlJob) {
+				const { connection } = sqlJob;
+				const parts = parseTableName(table);
 
-					const rpgleConfig = workspace.getConfiguration('vscode-rpgle');
-					const fieldDefMethod = rpgleConfig.get<string>('fieldMetadataProvider', 'CL');
-					logTableMetadataLifecycle(cacheKey, 'start', { table, provider: fieldDefMethod, startedAt });
+				const rpgleConfig = workspace.getConfiguration('vscode-rpgle');
+				const fieldDefMethod = rpgleConfig.get<string>('fieldMetadataProvider', 'CL');
+				logTableMetadataLifecycle(cacheKey, 'start', { table, provider: fieldDefMethod, startedAt });
 
-					const fetchViaDspffd = async () => {
-						const dateStr = Date.now().toString().substr(-6);
-						const randomFile = `R${parts.file.substring(0, 3)}${dateStr}`.substring(0, 10);
-						const fullPath = `QTEMP/${randomFile}`;
+				const fetchViaDspffd = async () => {
+					const dateStr = Date.now().toString().substr(-6);
+					const randomFile = `R${parts.file.substring(0, 3)}${dateStr}`.substring(0, 10);
+					const fullPath = `QTEMP/${randomFile}`;
 
-						const outfileRes = await rpgleSqlJob.runCL(
-							connection,
-							`QSYS/DSPFFD FILE(${parts.schema}/${parts.file}) OUTPUT(*OUTFILE) OUTFILE(${fullPath})`
-						);
+					const outfileRes = await sqlJob.runCL(
+						`QSYS/DSPFFD FILE(${parts.schema}/${parts.file}) OUTPUT(*OUTFILE) OUTFILE(${fullPath})`
+					);
 
-						if (!outfileRes.success) {
-							logWarn(`[vscode-rpgle] DSPFFD failed for ${cacheKey}: ${formatCLMessages(outfileRes.data)}`);
-							return undefined;
-						}
-
-						// getTable() is missing from newer Code for IBM i builds, so read the outfile with SQL.
-						try {
-							return await rpgleSqlJob.runSQL(connection, `select * from QTEMP.${randomFile}`);
-						} finally {
-							await rpgleSqlJob.runCL(connection, `QSYS/DLTF FILE(${fullPath})`);
-						}
-					};
-
-					try {
-						// Both providers resolve *LIBL in the SQL job, which doesn't start with the user's library list.
-						if (parts.schema === `*LIBL`) {
-							await rpgleSqlJob.applyLibraryList(connection);
-						}
-
-						let data: any[] | undefined;
-						let source: 'UDTF' | 'DSPFFD' = 'DSPFFD';
-
-						if (fieldDefMethod === 'UDTF') {
-							try {
-								await fieldListStartup;
-								const installed = await connection.getComponentManager().get(fieldListChecker.id);
-								if (!installed) {
-									const state = connection.getComponentManager().getComponentStates().find(s => s.id.name === fieldListChecker.id)?.state.status ?? 'not registered';
-									throw new Error(`FIELD_LIST is not installed (component state: ${state}).`);
-								}
-
-								const library = connection.getConfig().tempLibrary?.trim().toUpperCase();
-								if (!library) throw new Error('No temporary library configured.');
-
-								const fieldListRows = await queryFieldList(rpgleSqlJob.runnerFor(connection), parts.schema, parts.file, '*ALL', library);
-								data = convertFieldListToDspffdFormat(fieldListRows);
-								source = 'UDTF';
-								if (data.length === 0) {
-									logInfo(`[vscode-rpgle] FIELD_LIST returned 0 rows for ${cacheKey} (not found or not in the library list).`);
-								}
-							} catch (error) {
-								logWarn(`FIELD_LIST failed for ${cacheKey}, using DSPFFD instead: ${error}`);
-							}
-						}
-
-						if (!data) {
-							data = await fetchViaDspffd();
-						}
-
-						if (data) {
-							if (cacheGeneration === tableCacheGeneration && data.length > 0) {
-								tableObjectCache.set(cacheKey, {
-									fetchedAt: Date.now(),
-									source,
-									data
-								});
-								pruneTableCache();
-							}
-							logTableMetadataLifecycle(cacheKey, 'complete', { table, provider: source, startedAt, completedAt: Date.now(), rows: data.length, source, job: rpgleSqlJob.describeJob(connection) });
-							return data;
-						}
-					} catch (error) {
-						logTableMetadataLifecycle(cacheKey, 'error', { table, provider: fieldDefMethod, startedAt, completedAt: Date.now(), job: rpgleSqlJob.describeJob(connection), error });
+					if (!outfileRes.success) {
+						logWarn(`[vscode-rpgle] DSPFFD failed for ${cacheKey}: ${formatCLMessages(outfileRes.data)}`);
+						return undefined;
 					}
+
+					// getTable() is missing from newer Code for IBM i builds, so read the outfile with SQL.
+					try {
+						return await sqlJob.runSQL(`select * from QTEMP.${randomFile}`);
+					} finally {
+						await sqlJob.runCL(`QSYS/DLTF FILE(${fullPath})`);
+					}
+				};
+
+				try {
+					// Both providers resolve *LIBL in the SQL job, which doesn't start with the user's library list.
+					if (parts.schema === `*LIBL`) {
+						await sqlJob.applyLibraryList();
+					}
+
+					let data: any[] | undefined;
+					let source: 'UDTF' | 'DSPFFD' = 'DSPFFD';
+
+					if (fieldDefMethod === 'UDTF') {
+						try {
+							await fieldListStartup;
+							const installed = await connection.getComponentManager().get(fieldListChecker.id);
+							if (!installed) {
+								const state = connection.getComponentManager().getComponentStates().find(s => s.id.name === fieldListChecker.id)?.state.status ?? 'not registered';
+								throw new Error(`FIELD_LIST is not installed (component state: ${state}).`);
+							}
+
+							const library = connection.getConfig().tempLibrary?.trim().toUpperCase();
+							if (!library) throw new Error('No temporary library configured.');
+
+							const fieldListRows = await queryFieldList(sqlJob, parts.schema, parts.file, '*ALL', library);
+							data = convertFieldListToDspffdFormat(fieldListRows);
+							source = 'UDTF';
+							if (data.length === 0) {
+								logInfo(`[vscode-rpgle] FIELD_LIST returned 0 rows for ${cacheKey} (not found or not in the library list).`);
+							}
+						} catch (error) {
+							logWarn(`FIELD_LIST failed for ${cacheKey}, using DSPFFD instead: ${error}`);
+						}
+					}
+
+					if (!data) {
+						data = await fetchViaDspffd();
+					}
+
+					if (data) {
+						if (cacheGeneration === tableCacheGeneration && data.length > 0) {
+							tableObjectCache.set(cacheKey, {
+								fetchedAt: Date.now(),
+								source,
+								data
+							});
+							pruneTableCache();
+						}
+						logTableMetadataLifecycle(cacheKey, 'complete', { table, provider: source, startedAt, completedAt: Date.now(), rows: data.length, source, job: sqlJob.getJobId() });
+						return data;
+					}
+				} catch (error) {
+					logTableMetadataLifecycle(cacheKey, 'error', { table, provider: fieldDefMethod, startedAt, completedAt: Date.now(), job: sqlJob.getJobId(), error });
 				}
 			}
 

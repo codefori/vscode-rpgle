@@ -7,7 +7,10 @@
  * - Converting field data to vscode-rpgle's internal field format
  */
 
-import type { SqlRunner } from './dedicatedSqlJob';
+/** Where a FIELD_LIST query runs: vscode-rpgle's SQL job or the IBM i connection. */
+export interface SqlRunner {
+    runSQL(statement: string): Promise<any[]>;
+}
 
 export interface FieldListRow {
     LIBRARY_NAME: string;

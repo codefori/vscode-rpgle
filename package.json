@@ -253,7 +253,8 @@
 		"cli:dev:rpglint": "cd cli/rpglint && npm run webpack:dev"
 	},
 	"devDependencies": {
-		"@halcyontech/vscode-ibmi-types": "^3.0.17",
+		"@halcyontech/vscode-ibmi-types": "^3.0.18",
+		"@ibm/mapepire-js": "1.1.1",
 		"@types/node": "^22.x",
 		"@typescript-eslint/eslint-plugin": "^8.70.1",
 		"@typescript-eslint/parser": "^8.70.1",
