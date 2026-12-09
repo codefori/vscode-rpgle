@@ -16,6 +16,7 @@ export interface CacheProps {
   parameters?: Declaration[];
   symbolRegister?: SymbolRegister;
   sqlReferences?: Declaration[];
+  cursors?: Declaration[];
   includes?: IncludeStatement[];
   parseTree?: { [fileUri: string]: any[] };
 }

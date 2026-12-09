@@ -36,6 +36,40 @@ export function getParser(uri: string): IParser {
 	return ParserFactory.isOpmFile(uri) ? opmParser : parser;
 }
 
+/** Requests waiting for the pending parse of a document, by URI. A URI is listed while a parse of it is pending. */
+const pendingParses: { [uri: string]: (() => void)[] | undefined } = {};
+
+/** Marks the document as changed: its parsed cache is out of date until {@link markParseDone}. */
+export function markParsePending(uri: string) {
+	if (!pendingParses[uri]) {
+		pendingParses[uri] = [];
+	}
+}
+
+/** Marks the parsed cache of the document as up to date and releases the requests waiting for it. */
+export function markParseDone(uri: string) {
+	const waiting = pendingParses[uri];
+	delete pendingParses[uri];
+	waiting?.forEach(release => release());
+}
+
+/**
+ * Resolves once the parsed cache of the document matches its latest content,
+ * or after `timeout` milliseconds, whichever comes first.
+ */
+export function waitForParse(uri: string, timeout = 30000): Promise<void> {
+	const waiting = pendingParses[uri];
+	if (!waiting) return Promise.resolve();
+
+	return new Promise(resolve => {
+		const timer = setTimeout(resolve, timeout);
+		waiting.push(() => {
+			clearTimeout(timer);
+			resolve();
+		});
+	});
+}
+
 const wordMatch = /[\w\#\$@]/;
 
 export function getWordRangeAtPosition(document: TextDocument, position: Position): string | undefined {

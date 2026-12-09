@@ -12,7 +12,8 @@ import type { tablePromise, includeFilePromise, IncludeFetchResult } from "../pa
 
 const HALF_HOUR = (30 * 60 * 1000);
 
-export type TableDetail = { [name: string]: { fetched: number, fetching?: boolean, recordFormats: Declaration[] } };
+/** Record formats of the tables, by name. `pending` is set while the table is being fetched. */
+export type TableDetail = { [name: string]: { fetched: number, pending?: Promise<Declaration[]>, recordFormats: Declaration[] } };
 export interface ParseOptions { withIncludes?: boolean, ignoreCache?: boolean, collectReferences?: boolean };
 
 const PROGRAMPARMS_NAME = `PROGRAMPARMS`;
@@ -43,44 +44,42 @@ export default class Parser {
 		if (name === undefined || (name && name.trim() === ``)) return [];
 		if (!this.tableFetch) return [];
 		const table = name.toUpperCase();
-		const existingVersion = table;
 		const now = Date.now();
+		const existing = this.tables[table];
 
-		if (this.tables[existingVersion]) {
-			// We use this to make sure we aren't running this all over the place
-			if (this.tables[existingVersion].fetching) return [];
+		if (existing) {
+			// Another parse is already fetching this table: share its result rather than going without fields
+			if (existing.pending) {
+				return (await existing.pending).map(d => d.clone());
+			}
 
 			// If we still have a cached version, let's use that
-			if (now <= (this.tables[existingVersion].fetched + HALF_HOUR)) {
-				return this.tables[existingVersion].recordFormats.map(d => d.clone());
+			if (now <= (existing.fetched + HALF_HOUR)) {
+				return existing.recordFormats.map(d => d.clone());
 			}
 		}
 
-		this.tables[existingVersion] = {
-			fetching: true,
+		const tableFetch = this.tableFetch;
+		// When the fetch fails the table is cached without record formats, so it is not fetched again
+		const pending = Promise.resolve()
+			.then(() => tableFetch(table, aliases))
+			.catch((): Declaration[] => []);
+
+		this.tables[table] = {
 			fetched: 0,
+			pending,
 			recordFormats: []
 		};
 
-		let newDefs: Declaration[];
+		const newDefs = await pending;
 
-		try {
-			newDefs = await this.tableFetch(table, aliases);
-
-			this.tables[existingVersion] = {
+		// Unless the table cache was cleared in the meantime
+		if (this.tables[table]?.pending === pending) {
+			this.tables[table] = {
 				fetched: now,
 				recordFormats: newDefs
 			};
-		} catch (e) {
-			// Failed. Don't fetch it again
-			this.tables[existingVersion] = {
-				fetched: now,
-				recordFormats: []
-			};
-			newDefs = [];
 		}
-
-		this.tables[existingVersion].fetching = false;
 
 		return newDefs.map(d => d.clone());
 	}
@@ -1322,6 +1321,27 @@ export default class Parser {
 
 							const pIs = (part: string | undefined, value: string) => {
 								return part && part === value;
+							}
+
+							// exec sql declare <name> [NO SCROLL | [ASENSITIVE|INSENSITIVE|SENSITIVE [STATIC|DYNAMIC]] SCROLL] cursor ...
+							if (pIs(parts[2], `DECLARE`) && tokens[3]?.type === `word`) {
+								const cursorOptions = [`NO`, `SCROLL`, `ASENSITIVE`, `INSENSITIVE`, `SENSITIVE`, `STATIC`, `DYNAMIC`];
+								const cursorAt = parts.indexOf(`CURSOR`, 4);
+
+								if (cursorAt >= 4 && parts.slice(4, cursorAt).every(part => cursorOptions.includes(part))) {
+									const cursor = new Declaration(`cursor`);
+									cursor.name = partsLower[3];
+									cursor.position = {
+										path: fileUri,
+										range: tokens[3].range
+									};
+									cursor.range = {
+										start: currentStmtStart.line,
+										end: lineNumber
+									};
+
+									scope.cursors.push(cursor);
+								}
 							}
 
 							if (tokens.length > 2 && !pIncludes(`FETCH`)) {

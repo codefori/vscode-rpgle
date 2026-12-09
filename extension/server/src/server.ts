@@ -9,8 +9,8 @@ import {
 	WorkspaceFolder,
 } from 'vscode-languageserver/node';
 
-import documentSymbolProvider from './providers/documentSymbols';
-import { documents, getParser, opmParser, parser } from './providers';
+import documentSymbolProvider, { setOutlineCodeBlocks } from './providers/documentSymbols';
+import { documents, getParser, markParseDone, markParsePending, opmParser, parser } from './providers';
 import definitionProvider from './providers/definition';
 import { URI } from 'vscode-uri';
 import completionItemProvider from './providers/completionItem';
@@ -121,12 +121,19 @@ connection.onInitialize((params: InitializeParams) => {
 connection.onInitialized(() => {
 	initializeLogLevel();
 
-	if (projectEnabled) {
-		let lastPreParseOnStartup: boolean | undefined;
-		let lastFileLimit: number | undefined;
+	connection.workspace.getConfiguration(`vscode-rpgle`)
+		.then(settings => setOutlineCodeBlocks(settings?.outlineCodeBlocks))
+		.catch(() => {});
 
-		connection.onDidChangeConfiguration(params => {
-			const settings = params.settings?.['vscode-rpgle'];
+	let lastPreParseOnStartup: boolean | undefined;
+	let lastFileLimit: number | undefined;
+
+	connection.onDidChangeConfiguration(params => {
+		const settings = params.settings?.['vscode-rpgle'];
+
+		setOutlineCodeBlocks(settings?.outlineCodeBlocks);
+
+		if (projectEnabled) {
 			const preParseOnStartup: boolean = settings?.enableLocalProjectPreparsing ?? true;
 			const fileLimit: number = settings?.localProjectPreparsingFileLimit ?? 1000;
 
@@ -136,8 +143,10 @@ connection.onInitialized(() => {
 				console.log(`Reloading workspace as local project preparsing settings changed.`);
 				Project.loadWorkspace();
 			}
-		});
+		}
+	});
 
+	if (projectEnabled) {
 		Project.initialise();
 	}
 
@@ -426,6 +435,17 @@ const documentParseState: {
 	}
 } = {};
 
+/**
+ * Releases the requests waiting for the parse of the document,
+ * unless a newer edit is still waiting for its own parse.
+ */
+function releaseIfUpToDate(uri: string, isLatest: boolean) {
+	const state = documentParseState[uri];
+	if (state && isLatest && !state.timer && !state.needsReparse) {
+		markParseDone(uri);
+	}
+}
+
 // Execute a parse for a document
 function executeParse(uri: string, parseId: number, document: any) {
 	const fileName = getDisplayName(uri);
@@ -480,6 +500,8 @@ function executeParse(uri: string, parseId: number, document: any) {
 			logWithTimestamp(`Parse completed: ${fileName} (parseId: ${parseId}, ${duration}ms, no cache)`, LogLevel.DEBUG);
 		}
 
+		releaseIfUpToDate(uri, isLatest);
+
 		// If a re-parse was queued while this parse was running, trigger it now
 		if (state.needsReparse) {
 			state.needsReparse = false;
@@ -492,6 +514,9 @@ function executeParse(uri: string, parseId: number, document: any) {
 		state.isParsing = false;
 		logWithTimestamp(`Parse error: ${fileName} (parseId: ${parseId}, ${duration}ms)`, LogLevel.ERROR);
 		console.error(`Error parsing ${uri}:`, err);
+
+		// Nothing better is coming for this content: release the requests waiting for it
+		releaseIfUpToDate(uri, parseId === state.parseId);
 
 		// If a re-parse was queued, trigger it even after an error
 		if (state.needsReparse) {
@@ -521,6 +546,7 @@ documents.onDidChangeContent(handler => {
 
 	// Increment parse ID to invalidate any in-flight parses
 	state.parseId++;
+	markParsePending(uri);
 	const currentParseId = state.parseId;
 
 	// Parse immediately without debounce for:
