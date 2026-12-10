@@ -2,15 +2,28 @@
 import { DocumentFormattingParams, ProgressToken, Range, TextEdit, WorkDoneProgress } from 'vscode-languageserver';
 import { calculateOffset, getActions, getLintOptions } from '.';
 import { documents, parser } from '..';
-import Linter from '../../../../../language/ile/linter';
+import Linter, { getIndentEdits } from '../../../../../language/ile/linter';
+import { isFullyFreeSource } from '../../../../../language/ile/mixedSource';
+import { ParserFactory } from '../../../../../language/parserFactory';
+
+/** An edit that keeps every character after it in the same column (same length, on one line). */
+function keepsColumns(edit: TextEdit) {
+	return edit.range.start.line === edit.range.end.line
+		&& edit.newText.length === edit.range.end.character - edit.range.start.character
+		&& !edit.newText.includes(`\n`);
+}
 
 export default async function documentFormattingProvider(params: DocumentFormattingParams): Promise<TextEdit[] | undefined> {
 	const uri = params.textDocument.uri;
 	const document = documents.get(uri);
 
 	if (document) {
-		const isFree = (document.getText(Range.create(0, 0, 0, 6)).toUpperCase() === `**FREE`);
-		if (isFree) {
+		const isFree = isFullyFreeSource(document.getText(Range.create(0, 0, 0, 6)));
+		// Other ILE sources may mix fixed and free format: only their free-form code is formatted.
+		// OPM sources (RPG III) have no free-form code and use different fixed-format columns.
+		const isMixed = !isFree && !ParserFactory.isOpmFile(uri);
+
+		if (isFree || isMixed) {
 			let options = (await getLintOptions(document.uri));
 			let docs = await parser.getDocs(document.uri);
 
@@ -30,7 +43,8 @@ export default async function documentFormattingProvider(params: DocumentFormatt
 				// Next up, let's fix all the other things!
 				const { errors } = Linter.getErrors({
 					uri: document.uri,
-					content: document.getText()
+					content: document.getText(),
+					mixedSource: isMixed
 				}, options, docs);
 
 
@@ -50,6 +64,14 @@ export default async function documentFormattingProvider(params: DocumentFormatt
 						if (action.edit && action.edit.changes) {
 							const uris = action.edit.changes;
 							const suggestedEdits = uris[document.uri];
+
+							// In a mixed source, an edit that changes the length of a line could move code
+							// past column 80 (or move fixed-format columns), so only column-preserving edits are applied.
+							if (isMixed && !suggestedEdits.every(keepsColumns)) {
+								skippedChanges += 1;
+								return;
+							}
+
 							const editedLineBefore = suggestedEdits[0] ? linesChanged.includes(suggestedEdits[0].range.start.line) : false;
 							if (!editedLineBefore) {
 								suggestedEdits.forEach(edit => {
@@ -68,15 +90,14 @@ export default async function documentFormattingProvider(params: DocumentFormatt
 
 
 				// First we do all the indentation fixes.
-				const { indentErrors } = Linter.getErrors({
+				const { indentErrors, indentBase } = Linter.getErrors({
 					uri: document.uri,
-					content: document.getText()
+					content: document.getText(),
+					mixedSource: isMixed
 				}, options, docs);
 
-				const indentFixes = indentErrors.map(error => {
-					const range = Range.create(error.line, 0, error.line, error.currentIndent);
-					return TextEdit.replace(range, ``.padEnd(error.expectedIndent, ` `));
-				});
+				const indentFixes = getIndentEdits(indentErrors, indentBase)
+					.map(edit => TextEdit.replace(Range.create(edit.line, edit.start, edit.line, edit.end), edit.newText));
 
 				return [...fixes, ...indentFixes];
 			}

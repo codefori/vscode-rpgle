@@ -6,7 +6,7 @@ Adds functionality to assist in writing accurate, readable and consistent RPG la
 
 - Content assist
 - Outline view
-- Linter, including indentation checking and reformatting (`**FREE` only)
+- Linter, including indentation checking (`**FREE` only) and reformatting (`**FREE`, and the free-form code of mixed fixed/free sources)
 - Column assist for fixed-format RPGLE and OPM RPG
 
 Depends on the Code for IBM i extension due to source code living on the remote system when developing with source members.
@@ -63,3 +63,4 @@ Thanks so much to everyone [who has contributed](https://github.com/codefori/vsc
 - [@bpmcpherson](https://github.com/bpmcpherson)
 - [@arora23saurabh](https://github.com/arora23saurabh)
 - [@cole-maxwell1](https://github.com/cole-maxwell1)
+- [@fnicolini](https://github.com/fnicolini)
