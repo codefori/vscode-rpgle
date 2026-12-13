@@ -4,7 +4,7 @@ import Cache from "../models/cache";
 import Declaration from "../models/declaration";
 
 import oneLineTriggers from "../models/oneLineTriggers";
-import { parseFLine, parseCLine, parsePLine, parseDLine, getPrettyType, prettyTypeFromDSpecTokens, parseISpec, prettyTypeFromISpecTokens, getLikeDefineType } from "../models/fixed";
+import { parseFLine, parseCLine, parsePLine, parseDLine, getPrettyType, prettyTypeFromDSpecTokens, parseISpec, prettyTypeFromISpecTokens, getLikeDefineType, hasDataType } from "../models/fixed";
 import { Token } from "./types";
 import { Keywords } from "./parserTypes";
 import { NO_NAME } from "./statement";
@@ -219,24 +219,38 @@ export default class Parser {
 		scopes.push(new Cache());
 
 		/** `*LIKE DEFINE` fields whose referenced field type was not known when they were declared */
-		let pendingLikeDefines: { def: Declaration, refName: string, adjustment?: string, line: number }[] = [];
+		let pendingLikeDefines: { def: Declaration, refName: string, adjustment?: string, lookupScopes: Cache[], isSubfield: boolean }[] = [];
 
-		const resolveLikeDefine = (refName: string, line: number, adjustment?: string): Keywords | undefined => {
+		/** Finds a field from the innermost scope (e.g. the subprocedure being parsed) out to the global scope */
+		const findInScopes = (lookupScopes: Cache[], name: string): Declaration | undefined => {
+			for (let i = lookupScopes.length - 1; i >= 0; i--) {
+				const def = lookupScopes[i].find(name);
+				if (def) return def;
+			}
+		};
+
+		/**
+		 * Resolves the type of a `*LIKE DEFINE` result field.
+		 * Returns undefined when the referenced field type is not known yet,
+		 * and null when the referenced field cannot be used by `*LIKE DEFINE`.
+		 */
+		const resolveLikeDefine = (refName: string, lookupScopes: Cache[], adjustment: string | undefined, isSubfield: boolean): Keywords | null | undefined => {
 			let name = refName;
 			// Follow LIKE chains (e.g. D-spec LIKE keyword) a few levels deep
 			for (let depth = 0; depth < 5; depth++) {
-				const ref = scopes[0].findDefinition(line, name);
+				const ref = findInScopes(lookupScopes, name);
 				if (!ref) return;
 
 				// A field still waiting for its own *LIKE DEFINE to resolve: following its
 				// placeholder LIKE would skip its length adjustment, so wait for it instead
 				if (pendingLikeDefines.some(pending => pending.def === ref)) return;
 
-				const type = getLikeDefineType(ref.keyword, adjustment);
-				if (type) return type;
+				const type = getLikeDefineType(ref.keyword, adjustment, isSubfield);
+				if (type !== undefined) return type;
 
-				if (typeof ref.keyword[`LIKE`] !== `string`) return;
-				name = ref.keyword[`LIKE`] as string;
+				const like = ref.keyword[`LIKE`];
+				if (typeof like !== `string`) return;
+				name = like;
 			}
 		};
 
@@ -1755,56 +1769,57 @@ export default class Parser {
 
 								const isLikeDefine = cSpec.opcode?.value === `DEFINE` && cSpec.factor1?.value.toUpperCase() === `*LIKE`;
 
+								const defineCalcField = (result: Token, keyword: Keywords) => {
+									currentSub = new Declaration(`variable`);
+									currentSub.name = result.value;
+									currentSub.keyword = keyword;
+									currentSub.position = {
+										path: fileUri,
+										range: result.range
+									};
+									currentSub.range = {
+										start: lineNumber,
+										end: lineNumber
+									};
+
+									scope.addSymbol(currentSub);
+									return currentSub;
+								};
+
 								if (isLikeDefine) {
 									// *LIKE DEFINE: the result field takes the attributes of factor 2,
 									// with the length (positions 64-68) being an optional +/- adjustment
-									if (cSpec.result && cSpec.factor2 && !scopes[0].findDefinition(lineNumber, cSpec.result.value)) {
+									if (cSpec.result && cSpec.factor2) {
 										const refName = cSpec.factor2.value;
 										const adjustment = cSpec.fieldLength?.value;
+										const lookupScopes = [...scopes];
 
-										currentSub = new Declaration(`variable`);
-										currentSub.name = cSpec.result.value;
-										currentSub.position = {
-											path: fileUri,
-											range: cSpec.result.range
-										};
-										currentSub.range = {
-											start: lineNumber,
-											end: lineNumber
-										};
+										const existing = findInScopes(lookupScopes, cSpec.result.value);
+										// A data structure subfield declared without a type gets it from the *LIKE DEFINE
+										const isUntypedSubfield = existing?.type === `subitem` && !hasDataType(existing.keyword) && existing.keyword[`LIKE`] === undefined;
 
-										const resolved = resolveLikeDefine(refName, lineNumber, adjustment);
-										if (resolved) {
-											currentSub.keyword = resolved;
-										} else {
-											currentSub.keyword = { LIKE: refName };
-											pendingLikeDefines.push({ def: currentSub, refName, adjustment, line: lineNumber });
+										if (!existing || isUntypedSubfield) {
+											const isSubfield = isUntypedSubfield;
+											const resolved = resolveLikeDefine(refName, lookupScopes, adjustment, isSubfield);
+											const def = existing || defineCalcField(cSpec.result, {});
+
+											if (resolved) {
+												def.keyword = { ...def.keyword, ...resolved };
+											} else if (resolved === undefined) {
+												def.keyword = { ...def.keyword, LIKE: refName };
+												pendingLikeDefines.push({ def, refName, adjustment, lookupScopes, isSubfield });
+											}
 										}
-
-										scope.addSymbol(currentSub);
 									}
 								} else if (cSpec.result && cSpec.fieldLength) {
 									// This means we need to dynamically define this field
-									const fieldName = cSpec.result.value;
 									// Don't redefine this field.
-									if (!scopes[0].findDefinition(lineNumber, fieldName)) {
+									if (!findInScopes(scopes, cSpec.result.value)) {
 										const fieldLength = parseInt(cSpec.fieldLength.value);
 										const decimals = cSpec.fieldDecimals ? parseInt(cSpec.fieldDecimals.value) : undefined;
 										const type = decimals !== undefined ? `PACKED` : `CHAR`;
 
-										currentSub = new Declaration(`variable`);
-										currentSub.name = fieldName;
-										currentSub.keyword = { [type]: `${fieldLength}${decimals !== undefined ? `:${decimals}` : ``}` };
-										currentSub.position = {
-											path: fileUri,
-											range: cSpec.result.range
-										};
-										currentSub.range = {
-											start: lineNumber,
-											end: lineNumber
-										};
-
-										scope.addSymbol(currentSub);
+										defineCalcField(cSpec.result, { [type]: `${fieldLength}${decimals !== undefined ? `:${decimals}` : ``}` });
 									}
 								}
 							}
@@ -2200,9 +2215,10 @@ export default class Parser {
 		while (pendingLikeDefines.length > 0 && resolvedSome) {
 			resolvedSome = false;
 			pendingLikeDefines = pendingLikeDefines.filter(pending => {
-				const resolved = resolveLikeDefine(pending.refName, pending.line, pending.adjustment);
-				if (resolved) {
-					pending.def.keyword = resolved;
+				const resolved = resolveLikeDefine(pending.refName, pending.lookupScopes, pending.adjustment, pending.isSubfield);
+				if (resolved !== undefined) {
+					const { LIKE, ...keyword } = pending.def.keyword;
+					pending.def.keyword = resolved ? { ...keyword, ...resolved } : keyword;
 					resolvedSome = true;
 					return false;
 				}

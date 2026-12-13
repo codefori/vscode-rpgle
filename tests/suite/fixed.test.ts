@@ -1508,3 +1508,121 @@ test(`*LIKE DEFINE chained through a pending *LIKE DEFINE`, async () => {
 	const cFld = assertFound(cache.find(`CFLD`), `CFLD`);
 	expect(cFld.keyword[`PACKED`]).toBe(`10:0`);
 });
+
+test(`*LIKE DEFINE numeric format and varying fields`, async () => {
+	const lines = [
+		`     H   DFTACTGRP(*NO) ACTGRP(*CALLER) OPTION(*SRCSTMT:*NODEBUGIO)`,
+		``,
+		`     D zoner           S              3S 2`,
+		`     D packer          S              7P 2`,
+		`     D varch           S             10A   Varying`,
+		`     D char            S             12A`,
+		`     D`,
+		`     C     *LIKE         DEFINE    zoner         NewZone1         +3`,
+		`     C     *LIKE         DEFINE    packer        NewPacked1       +7`,
+		`     C     *LIKE         DEFINE    zoner         NewZone2`,
+		`     C     *LIKE         DEFINE    packer        NewPacked2`,
+		`     C     *LIKE         DEFINE    varch         NewVar`,
+		`     C     *LIKE         DEFINE    char          NewChar`,
+		`     C                   MOVE      *ON           *INLR`,
+		`     C                   return`,
+	].join(`\n`);
+
+	const cache = assertCache(await parser.getDocs(uri, lines, { ignoreCache: true, withIncludes: true }));
+
+	// Standalone numeric fields defined by *LIKE DEFINE are packed
+	const newZone1 = assertFound(cache.find(`NewZone1`), `NewZone1`);
+	expect(newZone1.keyword).toEqual({ PACKED: `6:2` });
+
+	const newPacked1 = assertFound(cache.find(`NewPacked1`), `NewPacked1`);
+	expect(newPacked1.keyword).toEqual({ PACKED: `14:2` });
+
+	const newZone2 = assertFound(cache.find(`NewZone2`), `NewZone2`);
+	expect(newZone2.keyword).toEqual({ PACKED: `3:2` });
+
+	const newPacked2 = assertFound(cache.find(`NewPacked2`), `NewPacked2`);
+	expect(newPacked2.keyword).toEqual({ PACKED: `7:2` });
+
+	// The length entry of a varying field excludes the 2-byte length prefix
+	const varch = assertFound(cache.find(`varch`), `varch`);
+	expect(varch.keyword[`VARCHAR`]).toBe(`10`);
+
+	// A varying field cannot be the source of *LIKE DEFINE (RNF7562): no type is given
+	const newVar = assertFound(cache.find(`NewVar`), `NewVar`);
+	expect(newVar.keyword).toEqual({});
+
+	const newChar = assertFound(cache.find(`NewChar`), `NewChar`);
+	expect(newChar.keyword).toEqual({ CHAR: `12` });
+});
+
+test(`*LIKE DEFINE completes an untyped data structure subfield as zoned`, async () => {
+	// Matches the compiler cross-reference: SUBFLD S(8,2), SAMEZ S(7,2), DIFFCH A(10) (RNF0515)
+	const lines = [
+		`     H DFTACTGRP(*NO) ACTGRP(*CALLER)`,
+		`     D packer          S              7P 2`,
+		`     D myDs            DS`,
+		`     D  subFld`,
+		`     D  sameZ                         7S 2`,
+		`     D  diffCh                       10A`,
+		`     C     *LIKE         DEFINE    packer        subFld           +1`,
+		`     C     *LIKE         DEFINE    packer        sameZ`,
+		`     C     *LIKE         DEFINE    packer        diffCh`,
+		`     C                   SETON                                        LR`,
+	].join(`\n`);
+
+	const cache = assertCache(await parser.getDocs(uri, lines, { ignoreCache: true, withIncludes: true }));
+
+	const myDs = assertFound(cache.find(`myDs`), `myDs`);
+
+	// A subfield declared without a type gets it from *LIKE DEFINE, in zoned format
+	const subFld = assertFound(myDs.subItems.find(sub => sub.name === `subFld`), `subFld`);
+	expect(subFld.keyword).toEqual({ ZONED: `8:2` });
+
+	// A subfield fully defined on the D-spec keeps its format
+	const sameZ = assertFound(myDs.subItems.find(sub => sub.name === `sameZ`), `sameZ`);
+	expect(sameZ.keyword).toEqual({ ZONED: `7:2` });
+
+	// A conflicting data type is a compile error (RNF0515) that defaults to the previous definition
+	const diffCh = assertFound(myDs.subItems.find(sub => sub.name === `diffCh`), `diffCh`);
+	expect(diffCh.keyword).toEqual({ CHAR: `10` });
+});
+
+test(`*LIKE DEFINE of integer and binary fields`, async () => {
+	// Matches the compiler cross-reference: NEWINT P(10,0), NEWUNS P(5,0), NEWBIN P(9,0), NEWINTP P(12,0)
+	const lines = [
+		`     H DFTACTGRP(*NO) ACTGRP(*CALLER)`,
+		`     D intFld          S             10I 0`,
+		`     D unsFld          S              5U 0`,
+		`     D binFld          S              9B 0`,
+		`     C     *LIKE         DEFINE    intFld        NewInt`,
+		`     C     *LIKE         DEFINE    unsFld        NewUns`,
+		`     C     *LIKE         DEFINE    binFld        NewBin`,
+		`     C     *LIKE         DEFINE    intFld        NewIntP          +2`,
+		`     C                   SETON                                        LR`,
+	].join(`\n`);
+
+	const cache = assertCache(await parser.getDocs(uri, lines, { ignoreCache: true, withIncludes: true }));
+
+	expect(assertFound(cache.find(`NewInt`), `NewInt`).keyword).toEqual({ PACKED: `10:0` });
+	expect(assertFound(cache.find(`NewUns`), `NewUns`).keyword).toEqual({ PACKED: `5:0` });
+	expect(assertFound(cache.find(`NewBin`), `NewBin`).keyword).toEqual({ PACKED: `9:0` });
+	expect(assertFound(cache.find(`NewIntP`), `NewIntP`).keyword).toEqual({ PACKED: `12:0` });
+});
+
+test(`*LIKE DEFINE resolves factor 2 in the subprocedure scope`, async () => {
+	const lines = [
+		`     H NOMAIN`,
+		`     D Base            S              5A`,
+		`     P MyProc          B`,
+		`     D Base            S             15A`,
+		`     C     *LIKE         DEFINE    Base          Copy             +2`,
+		`     P                 E`,
+	].join(`\n`);
+
+	const cache = assertCache(await parser.getDocs(uri, lines, { ignoreCache: true, withIncludes: true }));
+
+	const myProc = assertFound(cache.find(`MyProc`), `MyProc`);
+	const copy = assertFound(myProc.scope?.find(`Copy`), `Copy`);
+	expect(copy.keyword).toEqual({ CHAR: `17` });
+	expect(cache.find(`Copy`)).toBeUndefined();
+});

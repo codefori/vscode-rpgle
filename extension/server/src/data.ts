@@ -70,11 +70,15 @@ export function dspffdToRecordFormats(data: any, aliases = false): Declaration[]
 		}
 
 		let keywords: {[key: string]: string|true} = {};
-		if (row.WHVARL === `Y`) keywords[`VARYING`] = true;
+		const isVarying = row.WHVARL === `Y`;
+		if (isVarying) keywords[`VARYING`] = true;
+
+		// The DSPFFD byte length of a varying field includes its 2-byte length prefix
+		const dataLength = isVarying ? Number(strLength) - 2 : strLength;
 
 		const keywordValue = getPrettyType({
 			type,
-			len: digits === 0 ? strLength : digits,
+			len: digits === 0 ? dataLength : digits,
 			decimals: decimals,
 			keywords,
 			field: ``,
