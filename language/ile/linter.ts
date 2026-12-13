@@ -36,6 +36,10 @@ const errorText = {
 	'NoGlobalSubroutines': `Subroutines should not be defined in the global scope.`,
 	'NoLocalSubroutines': `Subroutines should not be defined in procedures.`,
 	'UnexpectedEnd': `Statement unexpected. Likely missing the equivalent \`DCL..\`/\`BEG..\``,
+	'MissingEndDS': `Missing \`END-DS\` for \`DCL-DS\` block.`,
+	'MissingEndPR': `Missing \`END-PR\` for \`DCL-PR\` block.`,
+	'MissingEndPI': `Missing \`END-PI\` for \`DCL-PI\` block.`,
+	'MissingEndENUM': `Missing \`END-ENUM\` for \`DCL-ENUM\` block.`,
 	'NoUnreferenced': `No reference to definition.`,
 	'NoExternalTo': `Cannot declare prototype to this external API.`,
 	'NoExecuteImmediate': `EXECUTE IMMEDIATE is not allowed.`,
@@ -59,6 +63,54 @@ type IndentError = {
   expectedIndent: number,
   currentIndent: number,
 };
+
+type DeclarationBlockType = `DCL-DS` | `DCL-PR` | `DCL-PI` | `DCL-ENUM`;
+
+const declarationBlocks: Record<DeclarationBlockType, { closer: string, error: ErrorType }> = {
+	'DCL-DS': { closer: `END-DS`, error: `MissingEndDS` },
+	'DCL-PR': { closer: `END-PR`, error: `MissingEndPR` },
+	'DCL-PI': { closer: `END-PI`, error: `MissingEndPI` },
+	'DCL-ENUM': { closer: `END-ENUM`, error: `MissingEndENUM` },
+};
+
+/** A declaration block that has been opened and still needs its `END-xx`. */
+interface OpenDeclaration {
+	type: DeclarationBlockType;
+	offset: IRange;
+	/** Opened inside a `/IF` block: another branch may open or close it, so it is never reported. */
+	conditional: boolean;
+	/** Still open at a `/COPY` or `/INCLUDE`: the member may close it, and only the current file is linted, so it is never reported. */
+	beforeInclude: boolean;
+}
+
+function getDeclarationBlockType(token: Token | undefined): DeclarationBlockType | undefined {
+	const value = token?.value?.toUpperCase();
+	if (token?.type === `declare` && value && Object.prototype.hasOwnProperty.call(declarationBlocks, value)) {
+		return value as DeclarationBlockType;
+	}
+}
+
+/**
+ * Detects two declarations merged in a single statement, e.g. a `DCL-DS` missing its `;`
+ * followed by another `DCL-DS`: another block starts before the first one is closed.
+ */
+function getMergedDeclarationError(statement: Token[]): IssueRange | undefined {
+	const type = getDeclarationBlockType(statement[0]);
+	if (!type) return;
+
+	const { closer, error } = declarationBlocks[type];
+	// e.g. LIKEDS/LIKEREC/OVERLOAD: the declaration needs no END-xx, only the `;` is missing.
+	const selfClosing: string[] = oneLineTriggers[type as keyof typeof oneLineTriggers] || [];
+	for (let i = 1; i < statement.length; i++) {
+		const value = statement[i].value?.toUpperCase();
+		if (statement[i].type === `end` && value === closer) return;
+		if (value && selfClosing.includes(value)) return;
+
+		if (getDeclarationBlockType(statement[i])) {
+			return { type: error, offset: statement[0].range };
+		}
+	}
+}
 
 function getCodeBeforeComment(sourceLine: string) {
 	const comment = tokenise(sourceLine).find(token => token.type === `comment`);
@@ -91,6 +143,80 @@ function getParenthesisDelta(code: string) {
 	}, 0);
 }
 
+const DECLARATION_DATA_TYPES = new Set([
+	`BINDEC`, `CHAR`, `DATE`, `FLOAT`, `GRAPH`, `IND`, `INT`, `OBJECT`, `PACKED`, `POINTER`, `TIME`, `TIMESTAMP`,
+	`UCS2`, `UNS`, `VARCHAR`, `VARGRAPH`, `VARUCS2`, `ZONED`, `LIKE`, `LIKEDS`, `LIKEREC`,
+]);
+
+/** Keywords that can continue a free-form declaration (CTL-OPT, DCL-F, DCL-xx, subfields and parameters) on a new line. */
+const DECLARATION_KEYWORDS = new Set([
+	...DECLARATION_DATA_TYPES,
+	// Definitions
+	`ALIAS`, `ALIGN`, `ALT`, `ALTSEQ`, `ASCEND`, `BASED`, `CCSID`, `CLASS`, `CONST`, `CTDATA`, `DATFMT`, `DESCEND`,
+	`DIM`, `DTAARA`, `EXPORT`, `EXT`, `EXTFLD`, `EXTFMT`, `EXTNAME`, `EXTPGM`, `EXTPROC`, `FROMFILE`, `IMPORT`, `INZ`,
+	`LEN`, `LIKEFILE`, `NOOPT`, `NULLIND`, `OCCURS`, `OPDESC`, `OPTIONS`, `OVERLAY`, `OVERLOAD`, `PACKEVEN`, `PERRCD`,
+	`PGMINFO`, `POS`, `PREFIX`, `PSDS`, `QUALIFIED`, `REQPROC`, `RTNPARM`, `SAMEPOS`, `SERIALIZE`, `SQLTYPE`, `STATIC`,
+	`TEMPLATE`, `TIMFMT`, `TOFILE`, `VALUE`, `VARYING`,
+	// Files
+	`BLOCK`, `COMMIT`, `DEVID`, `DISK`, `EXTDESC`, `EXTFILE`, `EXTIND`, `EXTMBR`, `FORMLEN`, `FORMOFL`, `HANDLER`,
+	`IGNORE`, `INCLUDE`, `INDDS`, `INFDS`, `INFSR`, `KEYED`, `KEYLOC`, `MAXDEV`, `OFLIND`, `PASS`, `PGMNAME`, `PLIST`,
+	`PRINTER`, `PRTCTL`, `RAFDATA`, `RECNO`, `RENAME`, `SAVEDS`, `SAVEIND`, `SEQ`, `SFILE`, `SLN`, `SPECIAL`, `USAGE`,
+	`USROPN`, `WORKSTN`,
+	// Control options
+	`ACTGRP`, `ALLOC`, `ALWNULL`, `AUT`, `BNDDIR`, `CCSIDCVT`, `COPYNEST`, `COPYRIGHT`, `CURSYM`, `CVTOPT`, `DATEDIT`,
+	`DCLOPT`, `DEBUG`, `DECEDIT`, `DECPREC`, `DFTACTGRP`, `DFTNAME`, `ENBPFRCOL`, `EXPROPTS`, `EXTBININT`, `FIXNBR`,
+	`FLTDIV`, `FORMSALIGN`, `FTRANS`, `GENLVL`, `INDENT`, `INTPREC`, `LANGID`, `MAIN`, `NOMAIN`, `OPENOPT`, `OPTIMIZE`,
+	`OPTION`, `PRFDTA`, `REQPREXP`, `SRTSEQ`, `STGMDL`, `TEXT`, `THREAD`, `TRUNCNBR`, `USRPRF`, `VALIDATE`,
+]);
+
+/** Declaration blocks (DCL-xx ... END-xx) tracked by the missing semicolon check. */
+const SEMICOLON_DECLARATION_BLOCKS = [`DS`, `PR`, `PI`, `ENUM`];
+
+/** A statement, possibly spanning several lines, that is not terminated yet. */
+interface PendingStatement {
+	code: string;
+	/** Part of a declaration: a CTL-OPT/DCL-xx statement or a subfield, parameter or enum value. */
+	isDeclaration: boolean;
+	/** The `DS`/`PR`/`PI`/`ENUM` block opened by this statement, when it is the DCL-xx header. */
+	block?: string;
+}
+
+function startPendingStatement(code: string, inDeclarationBlock: boolean): PendingStatement {
+	const declaration = code.match(/^(?:dcl-([a-z]+)|ctl-opt)\b/i);
+	const block = declaration?.[1]?.toUpperCase();
+
+	return {
+		code,
+		isDeclaration: declaration !== null || (inDeclarationBlock && !/^end-/i.test(code)),
+		block: block && SEMICOLON_DECLARATION_BLOCKS.includes(block) ? block : undefined,
+	};
+}
+
+/**
+ * Whether `code` continues the pending declaration on a new line, e.g. `likeds(y)` or `qualified`
+ * after `dcl-ds x`, or `end-ds` after an externally described `dcl-ds x extname('F')`.
+ * A line like `date char(8)` is a new subfield named after a keyword, not a continuation.
+ */
+function continuesDeclaration(code: string, statement: PendingStatement): boolean {
+	if (!statement.isDeclaration || !/^[a-z]/i.test(code)) return false;
+
+	const [first, second] = (code.match(/[a-z][\w-]*/gi) || []).map((word: string) => word.toUpperCase());
+
+	if (statement.block && first === `END-${statement.block}`) return true;
+
+	const startsWithKeyword = new RegExp(`^${first}\\s*(?:\\(|;|$)`, `i`).test(code)
+		|| (second !== undefined && !DECLARATION_DATA_TYPES.has(second));
+
+	return DECLARATION_KEYWORDS.has(first) && startsWithKeyword;
+}
+
+/** Whether, once `statement` is terminated, the following lines are inside a declaration block. */
+function isInDeclarationBlockAfter(statement: PendingStatement, inDeclarationBlock: boolean): boolean {
+	if (/\bend-(?:ds|pr|pi|enum)\b/i.test(statement.code)) return false;
+	if (statement.block) return !/\b(?:likeds|likerec|overload)\b/i.test(statement.code);
+	return inDeclarationBlock;
+}
+
 function getMissingSemicolonErrors(content: string): IssueRange[] {
   type SourceLine = { code: string, endOffset: number, indent: number };
   const errors: IssueRange[] = [];
@@ -114,6 +240,15 @@ function getMissingSemicolonErrors(content: string): IssueRange[] {
   let inEmbeddedSql = false;
   let sqlIndent = 0;
   let openParentheses = 0;
+  let pendingStatement: PendingStatement | undefined;
+  let inDeclarationBlock = false;
+
+  const endPendingStatement = () => {
+  	if (pendingStatement) {
+  		inDeclarationBlock = isInDeclarationBlockAfter(pendingStatement, inDeclarationBlock);
+  		pendingStatement = undefined;
+  	}
+  };
 
   for (const sourceLineWithEnding of content.split(`\n`)) {
   	const sourceLine = sourceLineWithEnding.endsWith(`\r`)
@@ -137,7 +272,8 @@ function getMissingSemicolonErrors(content: string): IssueRange[] {
   		continue;
   	}
 
-  	if (code.toUpperCase() === `**CTDATA` || /^\/EOF\b/i.test(code)) {
+  	// Compile-time data (`**CTDATA name`, `**FTRANS`, `**ALTSEQ`) is not RPG code
+  	if (/^\*\*(?:CTDATA|FTRANS|ALTSEQ)?(?:\s|$)/i.test(code) || /^\/EOF\b/i.test(code)) {
   		break;
   	}
 
@@ -165,6 +301,7 @@ function getMissingSemicolonErrors(content: string): IssueRange[] {
   			});
   			inEmbeddedSql = false;
   			previousLine = undefined;
+  			pendingStatement = undefined;
   			lastSqlLine = undefined;
   			sqlIndent = 0;
   		} else {
@@ -176,6 +313,7 @@ function getMissingSemicolonErrors(content: string): IssueRange[] {
   			if (sqlCode.endsWith(`;`)) {
   				inEmbeddedSql = false;
   				previousLine = undefined;
+  				pendingStatement = undefined;
   				lastSqlLine = undefined;
   				sqlIndent = 0;
   			}
@@ -184,7 +322,12 @@ function getMissingSemicolonErrors(content: string): IssueRange[] {
   		}
   	}
 
-  	const previousContinues = previousLine
+  	const declarationContinues = previousLine !== undefined
+      && !previousLine.code.endsWith(`;`)
+      && pendingStatement !== undefined
+      && continuesDeclaration(code, pendingStatement);
+
+  	const previousContinues = !declarationContinues && (previousLine
       && (!previousLine.code.endsWith(`;`))
       && (!previousLine.code.endsWith(`...`))
       && !expressionContinuation.test(previousLine.code)
@@ -194,7 +337,7 @@ function getMissingSemicolonErrors(content: string): IssueRange[] {
       && !conditionContinuation.test(code)
       || (previousLine
         && !previousLine.code.endsWith(`;`)
-        && startsNewRpgStatement);
+        && startsNewRpgStatement));
 
   	if (previousContinues && previousLine) {
   		errors.push({
@@ -202,6 +345,18 @@ function getMissingSemicolonErrors(content: string): IssueRange[] {
   			type: `MissingSemicolon`,
   		});
   		openParentheses = 0;
+  		// The previous statement ends here, without its `;`
+  		endPendingStatement();
+  	}
+
+  	if (pendingStatement) {
+  		pendingStatement.code += ` ${code}`;
+  	} else {
+  		pendingStatement = startPendingStatement(code, inDeclarationBlock);
+  	}
+
+  	if (code.endsWith(`;`)) {
+  		endPendingStatement();
   	}
 
   	openParentheses = Math.max(0, openParentheses + getParenthesisDelta(code));
@@ -258,8 +413,8 @@ export default class Linter {
 
     let inProcedure: ReferenceInfo | undefined;
     let inSubroutine: ReferenceInfo | undefined;
-    let inStruct: string[] = [];
-    let inPrototype = false;
+    let inStruct: OpenDeclaration[] = [];
+    let inPrototype: OpenDeclaration | undefined;
     let inOnExit = false;
 
     let lineNumber = -1;
@@ -289,6 +444,27 @@ export default class Linter {
     let directiveScope = 0;
     let currentRule = skipRules.none;
 
+    const openDeclaration = (type: DeclarationBlockType, token: Token): OpenDeclaration => ({
+    	type,
+    	offset: token.range,
+    	conditional: directiveScope > 0,
+    	beforeInclude: false,
+    });
+
+    const getOpenDeclarations = () => inPrototype ? [...inStruct, inPrototype] : inStruct;
+
+    // Reports the blocks still open at a scope boundary (DCL-PROC, END-PROC, end of source) and closes them.
+    const reportOpenDeclarations = () => {
+    	for (const block of getOpenDeclarations()) {
+    		if (!block.conditional && !block.beforeInclude) {
+    			errors.push({ type: declarationBlocks[block.type].error, offset: block.offset });
+    		}
+    	}
+
+    	inStruct = [];
+    	inPrototype = undefined;
+    };
+
     const doc = new Document(data.content);
 
     if (rules.MissingSemicolon) {
@@ -306,6 +482,31 @@ export default class Linter {
     	const firstValue = firstToken.value || ``;
     	lineNumber = docStatement.range.line;
     	currentIndent = docStatement.indent;
+
+    	const checkRules = ruleCount > 0 && ![skipRules.single, skipRules.singleRules].includes(currentRule);
+
+    	// Checked here and not with the other rules: a merged statement often contains
+    	// a blank line, which gives it a negative indent and skips the rules below.
+    	const mergedDeclaration = checkRules ? getMergedDeclarationError(statement) : undefined;
+    	if (mergedDeclaration) {
+    		// With MissingSemicolon enabled, the missing `;` is already reported as the root cause.
+    		if (!rules.MissingSemicolon) {
+    			errors.push(mergedDeclaration);
+    		}
+    	} else if (!getDeclarationBlockType(firstToken)) {
+    		// An END-xx merged with other code because of a missing `;` still closes its block,
+    		// otherwise it would be reported as missing at the end of the scope. The same goes for
+    		// a statement skipped with @rpglint-skip. Otherwise the first token is handled by the
+    		// rules below, unless the negative indent makes them skip it.
+    		for (const part of statement.slice(!checkRules || currentIndent < 0 ? 0 : 1)) {
+    			const closer = part.type === `end` ? part.value?.toUpperCase() : undefined;
+    			if (closer === `END-DS` || closer === `END-ENUM`) {
+    				inStruct.pop();
+    			} else if (closer === `END-PR` || closer === `END-PI`) {
+    				inPrototype = undefined;
+    			}
+    		}
+    	}
 
     	if (currentIndent >= 0) {
     		skipIndentCheck = false;
@@ -353,6 +554,15 @@ export default class Linter {
     			let isEmbeddedSQL = false;
 
     			const isDirective = firstToken.type === `directive`;
+    			let isDeclare = [`declare`, `end`].includes(firstToken.type);
+    			if (!isDeclare && rules.RequiresParameter) {
+    				// Subfields and enum members are not procedure calls. Use the parser's
+    				// declaration ranges (enums are stored as constants) for both scopes.
+    				const containsCurrentLine = (declaration: Declaration) => declaration.containsLine(data.uri, lineNumber);
+    				const localScope = globalProcs.find(procedure => procedure.scope && containsCurrentLine(procedure))?.scope;
+    				isDeclare = [globalScope, localScope].some(scope => scope !== undefined
+    					&& (scope.structs.some(containsCurrentLine) || scope.constants.some(containsCurrentLine)));
+    			}
 
     			if (statement.length >= 1) {
     				if (isDirective) {
@@ -369,7 +579,13 @@ export default class Linter {
     							if (directive === `/ENDIF`) {
     								// Directive ENDIF
     								directiveScope -= 1;
-    							}
+    							} else
+    								if (directive === `/COPY` || directive === `/INCLUDE`) {
+    									// The member may close the open blocks, for example with the END-DS
+    									for (const block of getOpenDeclarations()) {
+    										block.beforeInclude = true;
+    									}
+    								}
     				}
 
     				switch (firstToken.type) {
@@ -506,6 +722,8 @@ export default class Linter {
     					case `declare`:
     						if (statement.length < 2) break;
 
+    						const declarationOperation = firstValue.toUpperCase();
+
     						if (rules.SpecificCasing) {
     							const caseRule = rules.SpecificCasing.find(rule => [firstValue.toUpperCase(), `*DECLARE`].includes(rule.operation.toUpperCase()));
     							if (caseRule) {
@@ -537,7 +755,7 @@ export default class Linter {
     							});
     						}
 
-    						switch (firstValue.toUpperCase()) {
+    						switch (declarationOperation) {
     							case `BEGSR`:
     								if (inSubroutine) {
     									errors.push({
@@ -565,6 +783,8 @@ export default class Linter {
     								}
     								break;
     							case `DCL-PROC`:
+    								reportOpenDeclarations();
+
     								if (inSubroutine || inProcedure) {
     									errors.push({
     										offset: statement[0].range,
@@ -602,8 +822,14 @@ export default class Linter {
     								break;
 
     							case `DCL-PI`:
-    								if (!statement.some(s => s.type === `end`)) {
-    									inPrototype = true;
+    								const hasInlineEndPI = statement.some(part => part.value && part.value.toUpperCase() === `END-PI`);
+    								// A new interface starts: the previous prototype/interface was never closed.
+    								if (inPrototype) {
+    									reportOpenDeclarations();
+    								}
+
+    								if (!hasInlineEndPI && !mergedDeclaration) {
+    									inPrototype = openDeclaration(`DCL-PI`, firstToken);
     								}
     								break;
 
@@ -621,8 +847,13 @@ export default class Linter {
                       part.value?.toUpperCase() === `END-PR`
     								);
 
+    								// A new prototype starts: the previous one was never closed.
+    								if (inPrototype) {
+    									reportOpenDeclarations();
+    								}
+
     								// Condition inPrototype based on the results of our prior two checks.
-    								inPrototype = !(hasOverload || hasInlineEnd);
+    								inPrototype = hasOverload || hasInlineEnd || mergedDeclaration ? undefined : openDeclaration(`DCL-PR`, firstToken);
     								if (rules.PrototypeCheck || rules.NoExtProgramVariable) {
 
     									const extIndex = statement.findIndex(part => part.value && [`EXTPGM`, `EXTPROC`].includes(part.value.toUpperCase()));
@@ -651,8 +882,9 @@ export default class Linter {
     								break;
 
     							case `DCL-ENUM`:
-    								if (value) {
-    									inStruct.push(value);
+    								const hasInlineEndEnum = statement.some(part => part.value && part.value.toUpperCase() === `END-ENUM`);
+    								if (value && !hasInlineEndEnum && !mergedDeclaration) {
+    									inStruct.push(openDeclaration(`DCL-ENUM`, firstToken));
     								}
     								break;
 
@@ -700,9 +932,9 @@ export default class Linter {
     									statement.some(part => part.value && part.value.toUpperCase() === trigger)
     								);
 
-    								if (!hasInlineDclDsCloser) {
+    								if (!hasInlineDclDsCloser && !mergedDeclaration) {
     									if (value) {
-    										inStruct.push(value);
+    										inStruct.push(openDeclaration(`DCL-DS`, firstToken));
     									}
     								}
     								break;
@@ -778,6 +1010,8 @@ export default class Linter {
     								break;
 
     							case `END-PROC`:
+    								reportOpenDeclarations();
+
     								if (inProcedure === undefined || inSubroutine) {
     									errors.push({
     										offset: firstToken.range,
@@ -789,14 +1023,14 @@ export default class Linter {
     								break;
     							case `END-PR`:
     							case `END-PI`:
-    								if (inPrototype === false) {
+    								if (!inPrototype) {
     									errors.push({
     										offset: firstToken.range,
     										type: `UnexpectedEnd`,
     									});
     								}
 
-    								inPrototype = false;
+    								inPrototype = undefined;
     								break;
     						}
     						break;
@@ -1023,33 +1257,16 @@ export default class Linter {
     									}
     								}
 
-    								const isDeclare = [`declare`, `end`].includes(statement[0].type);
-
-    								if ((isDeclare && i >= 2) || !isDeclare) {
-    									if (rules.RequiresParameter && !inPrototype && !isDeclare) {
-    										// Check the procedure reference has a block following it
-    										const definedProcedure = globalProcs.find(proc => proc.name.toUpperCase() === upperName);
-    										if (definedProcedure) {
-    											let requiresBlock = false;
-    											// Don't require parms for procedures found in Ctl-Opt or directives
-    											if (isDeclare || isDirective) {
-    												// do nothing
-    											} else if (statement[i - 2] && statement[i - 2].type === `builtin` && statement[i - 2].value?.toUpperCase() === `%PADDR`) {
-    												// Do nothing because you can pass a function to PADDR as a reference
-
-    											} else if (statement.length <= i + 1) {
-    												requiresBlock = true;
-    											} else if (statement[i + 1].type !== `openbracket`) {
-    												requiresBlock = true;
-    											}
-
-    											if (requiresBlock) {
-    												errors.push({
-    													offset: part.range,
-    													type: `RequiresParameter`,
-    												});
-    											}
-    										}
+    								if (rules.RequiresParameter && !inPrototype && !isDeclare && !isDirective && !isEmbeddedSQL && statement[i - 1]?.type !== `dot`) {
+    									// %PADDR accepts a procedure reference without calling it.
+    									const isProcedureAddress = statement[i - 2]?.type === `builtin`
+    										&& statement[i - 2].value?.toUpperCase() === `%PADDR`;
+    									const definedProcedure = globalProcs.find(proc => proc.name.toUpperCase() === upperName);
+    									if (definedProcedure && !isProcedureAddress && statement[i + 1]?.type !== `openbracket`) {
+    										errors.push({
+    											offset: part.range,
+    											type: `RequiresParameter`,
+    										});
     									}
     								}
     								break;
@@ -1063,6 +1280,12 @@ export default class Linter {
     									});
 
     								} else if (rules.StringLiteralDupe && !isEmbeddedSQL && statement[0].type !== `declare`) {
+    									// The tokenizer can split an escaped apostrophe into two empty-looking tokens.
+    									if (part.value === `''` && data.content[part.range.start - 1] !== `'` &&
+    										data.content[part.range.end] !== `'`) {
+    										break;
+    									}
+
     									let foundBefore = stringLiterals.find(literal => literal.value === part.value);
 
     									// If it does not exist on our list, we can add it
@@ -1178,6 +1401,9 @@ export default class Linter {
     	}
 
     }
+
+    // Blocks still open at the end of the source
+    reportOpenDeclarations();
 
     if (stringLiterals.length > 0) {
     	const literalMinimum = rules.literalMinimum || 2;

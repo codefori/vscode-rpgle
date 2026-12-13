@@ -177,9 +177,9 @@ test("linter_missing_semicolon_between_prototypes", () => {
 
 	const errors = getMissingSemicolonErrors(lines);
 
-	expect(errors).toHaveLength(2);
+	// `Dcl-Pr ... End-Pr;` is a single valid statement: only the `;` after `End-Pr` is missing
+	expect(errors).toHaveLength(1);
 	expect(errors.map(error => error.offset.start)).toEqual([
-		endOfLineOffset(lines, `Dcl-Pr GetServerTimestamp Timestamp`),
 		endOfLineOffset(lines, `End-Pr`),
 	]);
 });
@@ -929,6 +929,53 @@ test('linter6', async () => {
 	expect(errors[1].type).to.equal('StringLiteralDupe');
 	expect(errors[1].offset.start).to.equal(271);
 	expect(errors[1].offset.end).to.equal(279);
+});
+
+test.each([`LF`, `CRLF`])(`StringLiteralDupe skips empty assignments in a loop (%s)`, async lineEnding => {
+	const lines = [
+		`**FREE`,
+		`ctl-opt main(example);`,
+		`dcl-proc example;`,
+		`  dcl-s a char(10);`,
+		`  dcl-s b char(10);`,
+		`  dcl-s c uns(10);`,
+		`  for c = 1 to 100;`,
+		`    a = '';`,
+		`    b = '';`,
+		`    a = 'sample';`,
+		`    b = 'sample';`,
+		`  endfor;`,
+		`end-proc;`
+	].join(lineEnding === `CRLF` ? `\r\n` : `\n`);
+
+	const cache = assertCache(await parser.getDocs(uri, lines, { ignoreCache: true }));
+	const { errors } = Linter.getErrors({ uri, content: lines }, { StringLiteralDupe: true }, cache);
+
+	expect(errors.map(({ type, offset }) => [type, offset.line])).toEqual([
+		[`StringLiteralDupe`, 9],
+		[`StringLiteralDupe`, 10]
+	]);
+
+	const { errors: blankErrors } = Linter.getErrors({ uri, content: lines }, {
+		StringLiteralDupe: true,
+		RequireBlankSpecial: true
+	}, cache);
+
+	expect(blankErrors.filter(error => error.type === `RequireBlankSpecial`).map(error => error.offset.line)).toEqual([7, 8]);
+});
+
+test.each([`' '`, `''''`])(`StringLiteralDupe still reports duplicates of %s`, literal => {
+	const lines = [
+		`**FREE`,
+		`dcl-s a char(10);`,
+		`dcl-s b char(10);`,
+		`a = ${literal};`,
+		`b = ${literal};`
+	].join(`\n`);
+	const { errors } = Linter.getErrors({ uri, content: lines }, { StringLiteralDupe: true });
+	const duplicateLines = errors.filter(error => error.type === `StringLiteralDupe`).map(error => error.offset.line);
+
+	expect([...new Set(duplicateLines)]).toEqual([3, 4]);
 });
 
 test('linter6_lf', async () => {
@@ -3437,6 +3484,247 @@ test("issue_251", async () => {
 	expect(lines.substring(errors[0].offset.start, errors[0].offset.end)).toBe(`iCost >= 10000`);
 });
 
+test.each([
+  { name: `simple`, declaration: [`dcl-ds myStruct qualified;`, `  time ind;`, `end-ds;`] },
+  { name: `nested`, declaration: [`dcl-ds myStruct qualified;`, `  dcl-ds nested;`, `    time ind;`, `  end-ds;`, `end-ds;`] },
+])(`issue_477_requires_parameter ignores $name subfield declarations`, async ({ declaration }) => {
+  const lines = [
+    `**FREE`,
+    `dcl-pr time ind extproc('time');`,
+    `end-pr;`,
+    ...declaration,
+    `*inlr = *on;`,
+  ].join(`\n`);
+
+  const cache = assertCache(await parser.getDocs(uri, lines, { ignoreCache: true, withIncludes: true }));
+  const { errors } = Linter.getErrors({ uri, content: lines }, { RequiresParameter: true }, cache);
+
+  expect(errors).toHaveLength(0);
+});
+
+test(`issue_477_requires_parameter_ignores_qualified_subfield_references`, async () => {
+  const lines = [
+    `**FREE`,
+    `dcl-pr time ind extproc('time');`,
+    `end-pr;`,
+    `dcl-ds myStruct qualified;`,
+    `  dcl-subf time ind;`,
+    `end-ds;`,
+    `dcl-s found ind;`,
+    `myStruct.time = *on;`,
+    `found = myStruct.time;`,
+    `*inlr = *on;`,
+  ].join(`\n`);
+
+  const cache = assertCache(await parser.getDocs(uri, lines, { ignoreCache: true, withIncludes: true }));
+  const { errors } = Linter.getErrors({ uri, content: lines }, { RequiresParameter: true }, cache);
+
+  expect(errors).toHaveLength(0);
+});
+
+test(`issue_477_requires_parameter_ignores_embedded_sql`, async () => {
+  const lines = [
+    `**FREE`,
+    `dcl-pr open int(10) extproc('open');`,
+    `end-pr;`,
+    `exec sql declare csrTest cursor for select * from sysibm.sysdummy1;`,
+    `exec sql`,
+    `  OPEN csrTest;`,
+    `exec sql close csrTest;`,
+    `*inlr = *on;`,
+  ].join(`\n`);
+
+  const cache = assertCache(await parser.getDocs(uri, lines, { ignoreCache: true, withIncludes: true }));
+  const { errors } = Linter.getErrors({ uri, content: lines }, { RequiresParameter: true }, cache);
+
+  expect(errors).toHaveLength(0);
+});
+
+test(`issue_477_requires_parameter_still_checks_calls_after_declarations_and_sql`, async () => {
+  const lines = [
+    `**FREE`,
+    `dcl-pr time ind extproc('time');`,
+    `end-pr;`,
+    `dcl-pr open int(10) extproc('open');`,
+    `end-pr;`,
+    `dcl-ds myStruct qualified;`,
+    `  dcl-subf time ind;`,
+    `end-ds;`,
+    `dcl-s result int(10);`,
+    `myStruct.time = time;`,
+    `myStruct.time = time();`,
+    `exec sql values 1 into :result;`,
+    `result = open;`,
+    `result = open();`,
+    `*inlr = *on;`,
+  ].join(`\n`);
+
+  const cache = assertCache(await parser.getDocs(uri, lines, { ignoreCache: true, withIncludes: true }));
+  const { errors } = Linter.getErrors({ uri, content: lines }, { RequiresParameter: true }, cache);
+
+  expect(errors).toHaveLength(2);
+  expect(errors).toMatchObject([
+    { type: `RequiresParameter`, offset: { start: lines.indexOf(`time;`), end: lines.indexOf(`time;`) + 4 } },
+    { type: `RequiresParameter`, offset: { start: lines.indexOf(`open;`), end: lines.indexOf(`open;`) + 4 } },
+  ]);
+});
+
+test.each([
+  { directive: `@rpglint-skip`, boundary: `start` },
+  { directive: `@rpglint-skip`, boundary: `end` },
+  { directive: `@rpglint-skip-rules`, boundary: `start` },
+  { directive: `@rpglint-skip-rules`, boundary: `end` },
+])(`issue_477_requires_parameter tracks struct $boundary with $directive`, async ({ directive, boundary }) => {
+  const lines = [
+    `**FREE`,
+    `dcl-pr time ind extproc('time');`,
+    `end-pr;`,
+    ...(boundary === `start` ? [`// ${directive}`] : []),
+    `dcl-ds myStruct qualified;`,
+    `  time ind;`,
+    ...(boundary === `end` ? [`// ${directive}`] : []),
+    `end-ds;`,
+    `myStruct.time = time;`,
+    `*inlr = *on;`,
+  ].join(`\n`);
+
+  const cache = assertCache(await parser.getDocs(uri, lines, { ignoreCache: true, withIncludes: true }));
+  const { errors } = Linter.getErrors({ uri, content: lines }, { RequiresParameter: true }, cache);
+  const callOffset = lines.lastIndexOf(`time;`);
+
+  expect(errors).toHaveLength(1);
+  expect(errors[0]).toMatchObject({
+    type: `RequiresParameter`,
+    offset: { start: callOffset, end: callOffset + 4 },
+  });
+});
+
+test.each([false, true])(`issue_477_requires_parameter after conditional DS (defined=%s)`, async (defined) => {
+  const lines = [
+    `**free`,
+    ...(defined ? [`/define A`] : []),
+    `dcl-pr time ind extproc('time');`,
+    `end-pr;`,
+    `/if defined(A)`,
+    `dcl-ds myStruct qualified;`,
+    `/else`,
+    `dcl-ds myStruct qualified template;`,
+    `/endif`,
+    `  a ind;`,
+    `end-ds;`,
+    `dcl-s x ind;`,
+    `x = time;`,
+  ].join(`\n`);
+
+  const cache = assertCache(await parser.getDocs(uri, lines, { ignoreCache: true, withIncludes: true }));
+  const { errors } = Linter.getErrors({ uri, content: lines }, { RequiresParameter: true }, cache);
+  const callOffset = lines.lastIndexOf(`time;`);
+
+  expect(errors).toHaveLength(1);
+  expect(errors).toMatchObject([
+    { type: `RequiresParameter`, offset: { start: callOffset, end: callOffset + 4 } },
+  ]);
+});
+
+test.each([
+  { name: `local nested DS`, declaration: [`dcl-ds data qualified;`, `dcl-ds nested;`, `time ind;`, `end-ds;`, `end-ds;`], local: true },
+  { name: `global enum`, declaration: [`dcl-enum values qualified;`, `time;`, `end-enum;`], local: false },
+  { name: `local enum`, declaration: [`dcl-enum values qualified;`, `time;`, `end-enum;`], local: true },
+  { name: `unfinished DS`, declaration: [`dcl-ds data qualified;`, `a ind;`], local: false },
+  { name: `inline DS`, declaration: [`dcl-ds data qualified;`, `time ind;`, `end-ds;`, `dcl-ds other likeds(data);`], local: false },
+  { name: `multiline field`, declaration: [`dcl-ds data qualified;`, `time`, `  ind;`, `end-ds;`], local: false },
+])(`issue_477_requires_parameter preserves calls after $name`, async ({ declaration, local }) => {
+  const lines = [
+    `**free`,
+    `dcl-pr time ind extproc('time');`,
+    `end-pr;`,
+    ...(local ? [`dcl-proc example;`] : []),
+    `dcl-s result ind;`,
+    ...declaration,
+    `result = time;`,
+    ...(local ? [`end-proc;`] : []),
+  ].join(`\n`);
+
+  const cache = assertCache(await parser.getDocs(uri, lines, { ignoreCache: true, withIncludes: true }));
+  // The unfinished DS is also reported as MissingEndDS; this test only covers RequiresParameter.
+  const errors = Linter.getErrors({ uri, content: lines }, { RequiresParameter: true }, cache).errors
+    .filter(error => error.type === `RequiresParameter`);
+  const callOffset = lines.lastIndexOf(`time;`);
+
+  expect(errors).toHaveLength(1);
+  expect(errors).toMatchObject([
+    { type: `RequiresParameter`, offset: { start: callOffset, end: callOffset + 4 } },
+  ]);
+});
+
+test.each([
+  {
+    name: `complete included DS with overlapping line numbers`,
+    declaration: [`/copy fields`],
+    include: [`**free`, `dcl-ds copied qualified;`, ...Array(3).fill(`// padding`), `time ind;`, `end-ds;`],
+  },
+  {
+    name: `DS closed on an earlier line in a copy member`,
+    declaration: [`dcl-ds data qualified;`, `time ind;`, `/copy fields`],
+    include: [`**free`, `end-ds;`],
+  },
+  {
+    name: `DS closed on a later line in a copy member`,
+    declaration: [`dcl-ds data qualified;`, `time ind;`, `/copy fields`],
+    include: [`**free`, ...Array(12).fill(`// padding`), `end-ds;`],
+  },
+  {
+    name: `DS opened in a copy member`,
+    declaration: [`/copy fields`, `time ind;`, `end-ds;`],
+    include: [`**free`, `dcl-ds data qualified;`],
+  },
+])(`issue_477_requires_parameter respects source files for $name`, async ({ declaration, include }) => {
+  const includeParser = setupParser();
+  includeParser.setIncludeFileFetch(async () => ({ found: true, uri: includeUri, content: include.join(`\n`) }));
+  const lines = [
+    `**free`,
+    `dcl-pr time ind extproc('time');`,
+    `end-pr;`,
+    `dcl-s result ind;`,
+    ...declaration,
+    `result = time;`,
+  ].join(`\n`);
+
+  const cache = assertCache(await includeParser.getDocs(uri, lines, { ignoreCache: true, withIncludes: true }));
+  const { errors } = Linter.getErrors({ uri, content: lines }, { RequiresParameter: true }, cache);
+  const callOffset = lines.lastIndexOf(`time;`);
+
+  expect(errors).toHaveLength(1);
+  expect(errors).toMatchObject([
+    { type: `RequiresParameter`, offset: { start: callOffset, end: callOffset + 4 } },
+  ]);
+});
+
+test(`issue_477_requires_parameter checks calls inside qualified array indexes`, async () => {
+  const lines = [
+    `**free`,
+    `dcl-pr time ind extproc('time');`,
+    `end-pr;`,
+    `dcl-pr nextIndex int(10) extproc('nextIndex');`,
+    `end-pr;`,
+    `dcl-ds data qualified;`,
+    `time ind dim(5);`,
+    `end-ds;`,
+    `dcl-s result ind;`,
+    `result = data.time(nextIndex());`,
+    `result = data.time(nextIndex);`,
+  ].join(`\n`);
+
+  const cache = assertCache(await parser.getDocs(uri, lines, { ignoreCache: true, withIncludes: true }));
+  const { errors } = Linter.getErrors({ uri, content: lines }, { RequiresParameter: true }, cache);
+  const callOffset = lines.lastIndexOf(`nextIndex`);
+
+  expect(errors).toHaveLength(1);
+  expect(errors).toMatchObject([
+    { type: `RequiresParameter`, offset: { start: callOffset, end: callOffset + 9 } },
+  ]);
+});
+
 test('paddr_issue_250', async () => {
 	const lines = [
 		`**FREE`,
@@ -4384,6 +4672,293 @@ test('inline end-ds closes dcl-ds in the same statement', async () => {
 	expect(indentErrors).toHaveLength(0);
 });
 
+test('missing end-ds: merged with the next declaration', () => {
+	const lines = [
+		`**free`,
+		`dcl-ds foo extname('SOMEFILE')`,
+		`  prefix(b4)`,
+		`dcl-ds foo2 extname('SOMEFILE2') end-ds;`,
+		`return;`
+	].join(`\n`);
+
+	const { errors } = Linter.getErrors({ uri, content: lines }, {
+		SQLRunner: true,
+	});
+
+	expect(errors).toMatchObject([
+		{ type: `MissingEndDS`, offset: { start: 7, end: 13 } }
+	]);
+});
+
+test('missing end-ds: merged statement with blank line (negative indent)', () => {
+	const lines = [
+		`**free`,
+		``,
+		`dcl-ds foo extname('SOMEFILE')`,
+		`   prefix(b4) `,
+		``,
+		`dcl-ds foo2 extname('SOMEFILE2') end-ds;`,
+		``,
+		`return;`
+	].join(`\n`);
+
+	const { errors } = Linter.getErrors({ uri, content: lines }, {
+		SQLRunner: true,
+	});
+
+	expect(errors).toMatchObject([
+		{ type: `MissingEndDS`, offset: { start: 8, end: 14 } }
+	]);
+});
+
+test('missing end-ds: merged statement respects @rpglint-skip and needs a rule enabled', () => {
+	const merged = [
+		`dcl-ds foo extname('SOMEFILE')`,
+		`   prefix(b4) `,
+		``,
+		`dcl-ds foo2 extname('SOMEFILE2') end-ds;`,
+		``,
+		`return;`
+	];
+
+	const skipped = Linter.getErrors({ uri, content: [`**free`, ``, `// @rpglint-skip`, ...merged].join(`\n`) }, {
+		SQLRunner: true,
+	});
+	expect(skipped.errors).toHaveLength(0);
+
+	const noRules = Linter.getErrors({ uri, content: [`**free`, ``, ...merged].join(`\n`) }, {});
+	expect(noRules.errors).toHaveLength(0);
+});
+
+test('missing end-ds: merged statement is not reported when MissingSemicolon is enabled', () => {
+	const lines = [
+		`**free`,
+		`dcl-ds foo extname('SOMEFILE')`,
+		`  prefix(b4)`,
+		`dcl-ds foo2 extname('SOMEFILE2') end-ds;`,
+		`return;`
+	].join(`\n`);
+
+	const { errors } = Linter.getErrors({ uri, content: lines }, {
+		MissingSemicolon: true,
+	});
+
+	// `prefix(b4)` continues the declaration: only the `;` after it is missing
+	expect(errors).toMatchObject([
+		{ type: `MissingSemicolon`, offset: { start: endOfLineOffset(lines, `  prefix(b4)`) } }
+	]);
+});
+
+test('missing end-pr, end-pi and end-enum: merged with the next declaration', () => {
+	const pr = Linter.getErrors({
+		uri, content: [
+			`**free`,
+			`dcl-pr bar extpgm('BAR')`,
+			`dcl-ds foo2 extname('SOMEFILE2') end-ds;`,
+			`return;`
+		].join(`\n`)
+	}, { SQLRunner: true });
+	expect(pr.errors).toMatchObject([{ type: `MissingEndPR`, offset: { start: 7, end: 13 } }]);
+
+	const pi = Linter.getErrors({
+		uri, content: [
+			`**free`,
+			`dcl-proc p;`,
+			`  dcl-pi *n`,
+			`  dcl-ds foo2 extname('SOMEFILE2') end-ds;`,
+			`end-proc;`
+		].join(`\n`)
+	}, { SQLRunner: true });
+	expect(pi.errors).toMatchObject([{ type: `MissingEndPI`, offset: { start: 21, end: 27 } }]);
+
+	const enumeration = Linter.getErrors({
+		uri, content: [
+			`**free`,
+			`dcl-enum colors`,
+			`dcl-ds foo2 extname('SOMEFILE2') end-ds;`,
+			`return;`
+		].join(`\n`)
+	}, { SQLRunner: true });
+	expect(enumeration.errors).toMatchObject([{ type: `MissingEndENUM`, offset: { start: 7, end: 15 } }]);
+});
+
+test('missing end-ds: semicolon present, block still open at end of source', () => {
+	const eof = Linter.getErrors({
+		uri, content: [
+			`**free`,
+			`dcl-ds foo extname('SOMEFILE')`,
+			`  prefix(b4);`,
+			`dcl-s x int(10);`,
+		].join(`\n`)
+	}, { SQLRunner: true });
+	expect(eof.errors).toMatchObject([{ type: `MissingEndDS`, offset: { start: 7, end: 13 } }]);
+
+	// The inner DS is closed, the outer one is not
+	const nested = Linter.getErrors({
+		uri, content: [
+			`**free`,
+			`dcl-ds foo extname('SOMEFILE');`,
+			`dcl-ds foo2 extname('SOMEFILE2') end-ds;`,
+			`return;`
+		].join(`\n`)
+	}, { SQLRunner: true });
+	expect(nested.errors).toMatchObject([{ type: `MissingEndDS`, offset: { start: 7, end: 13 } }]);
+});
+
+test('missing end-xx: block still open at dcl-proc / end-proc', () => {
+	const beforeProc = Linter.getErrors({
+		uri, content: [
+			`**free`,
+			`dcl-ds foo qualified;`,
+			`  a char(1);`,
+			`dcl-proc p;`,
+			`end-proc;`
+		].join(`\n`)
+	}, { SQLRunner: true });
+	expect(beforeProc.errors).toMatchObject([{ type: `MissingEndDS`, offset: { start: 7, end: 13 } }]);
+
+	const atEndProc = Linter.getErrors({
+		uri, content: [
+			`**free`,
+			`dcl-proc p;`,
+			`  dcl-ds foo qualified;`,
+			`    a char(1);`,
+			`end-proc;`,
+			`dcl-proc q;`,
+			`end-proc;`
+		].join(`\n`)
+	}, { SQLRunner: true });
+	expect(atEndProc.errors).toMatchObject([{ type: `MissingEndDS`, offset: { start: 21, end: 27 } }]);
+
+	const pi = Linter.getErrors({
+		uri, content: [
+			`**free`,
+			`dcl-proc p;`,
+			`  dcl-pi *n;`,
+			`    p1 int(10);`,
+			`end-proc;`
+		].join(`\n`)
+	}, { SQLRunner: true });
+	expect(pi.errors).toMatchObject([{ type: `MissingEndPI`, offset: { start: 21, end: 27 } }]);
+});
+
+test('missing end-xx: not reported when a /copy or /include may close the block', () => {
+	// The END-DS is in the copy member, which is not part of the linted file
+	const ds = Linter.getErrors({
+		uri, content: [
+			`**free`,
+			`dcl-ds foo qualified;`,
+			`  a char(1);`,
+			`/copy qrpglesrc,foo_end`,
+			`dcl-s x int(10);`,
+		].join(`\n`)
+	}, { SQLRunner: true });
+	expect(ds.errors).toHaveLength(0);
+
+	const pr = Linter.getErrors({
+		uri, content: [
+			`**free`,
+			`dcl-pr a extpgm('A');`,
+			`/include qrpglesrc,a_parms`,
+			`dcl-proc p;`,
+			`end-proc;`,
+		].join(`\n`)
+	}, { SQLRunner: true });
+	expect(pr.errors).toHaveLength(0);
+
+	// A block opened after the /copy is still checked
+	const after = Linter.getErrors({
+		uri, content: [
+			`**free`,
+			`dcl-ds foo qualified;`,
+			`/copy qrpglesrc,foo_end`,
+			`dcl-ds bar qualified;`,
+			`  b char(1);`,
+		].join(`\n`)
+	}, { SQLRunner: true });
+	expect(after.errors).toMatchObject([{ type: `MissingEndDS`, offset: { start: 53, end: 59 } }]);
+});
+
+test('missing end-pr and end-enum: semicolon present', () => {
+	const pr = Linter.getErrors({
+		uri, content: [
+			`**free`,
+			`dcl-pr a extpgm('A');`,
+			`  p1 int(10);`,
+			`dcl-pr b extpgm('B');`,
+			`end-pr;`
+		].join(`\n`)
+	}, { SQLRunner: true });
+	expect(pr.errors).toMatchObject([{ type: `MissingEndPR`, offset: { start: 7, end: 13 } }]);
+
+	const enumeration = Linter.getErrors({
+		uri, content: [
+			`**free`,
+			`dcl-enum colors;`,
+			`  red 1;`,
+		].join(`\n`)
+	}, { SQLRunner: true });
+	expect(enumeration.errors).toMatchObject([{ type: `MissingEndENUM`, offset: { start: 7, end: 15 } }]);
+});
+
+test('missing end-xx: not reported for valid declarations', () => {
+	const lines = [
+		`**free`,
+		`dcl-ds a extname('A') end-ds;`,
+		`dcl-ds b extname('B')`,
+		`  end-ds;`,
+		`dcl-ds c qualified;`,
+		`  x char(1);`,
+		`end-ds;`,
+		`dcl-ds d likeds(c);`,
+		`dcl-ds e qualified;`,
+		`  dcl-ds f;`,
+		`    y char(1);`,
+		`  end-ds;`,
+		`end-ds;`,
+		`dcl-pr g extpgm('G') end-pr;`,
+		`dcl-pr h overload(g);`,
+		`dcl-enum i;`,
+		`  z 1;`,
+		`end-enum;`,
+		`dcl-proc p;`,
+		`  dcl-pi *n end-pi;`,
+		`end-proc;`
+	].join(`\n`);
+
+	const { errors } = Linter.getErrors({ uri, content: lines }, {
+		SQLRunner: true,
+	});
+
+	expect(errors).toHaveLength(0);
+});
+
+test('missing end-xx: not reported for blocks opened inside /if', () => {
+	const lines = [
+		`**free`,
+		`/if defined(V1)`,
+		`dcl-pr a extproc('A');`,
+		`/else`,
+		`dcl-pr a extproc('B');`,
+		`/endif`,
+		`  p1 int(10);`,
+		`end-pr;`,
+		`/if defined(V1)`,
+		`dcl-ds d qualified;`,
+		`/else`,
+		`dcl-ds d qualified template;`,
+		`/endif`,
+		`  a char(1);`,
+		`end-ds;`
+	].join(`\n`);
+
+	const { errors } = Linter.getErrors({ uri, content: lines }, {
+		SQLRunner: true,
+	});
+
+	expect(errors).toHaveLength(0);
+});
+
 test("DS template references", async () => {
 	const lines = [
 		`**free`,
@@ -4561,4 +5136,94 @@ test('subfield casing #402', async () => {
 	expect(errors[0].type).toBe(`IncorrectVariableCase`);
 	expect(lines.substring(errors[0].offset.start, errors[0].offset.end)).toContain(`NAmE`);
 	expect(errors[0].newValue).toBe(`NAME`);
+});
+test('missing end-ds: END-DS skipped with @rpglint-skip still closes the block', () => {
+	for (const skip of [`// @rpglint-skip`, `// @rpglint-skip-rules`]) {
+		const { errors } = Linter.getErrors({
+			uri, content: [
+				`**free`,
+				`dcl-ds foo qualified;`,
+				`  a char(1);`,
+				skip,
+				`end-ds;`,
+			].join(`\n`)
+		}, { SQLRunner: true });
+
+		expect(errors).toHaveLength(0);
+	}
+});
+
+test('missing end-ds: merged LIKEDS/LIKEREC/OVERLOAD declarations need no END-xx', () => {
+	for (const declaration of [`dcl-ds foo likeds(bar)`, `dcl-ds foo likerec(fmt : *ALL)`, `dcl-pr foo overload(fooA : fooB)`]) {
+		const { errors } = Linter.getErrors({
+			uri, content: [
+				`**free`,
+				declaration,
+				`dcl-ds foo2 extname('SOMEFILE2') end-ds;`,
+				`return;`
+			].join(`\n`)
+		}, { SQLRunner: true });
+
+		expect(errors).toHaveLength(0);
+	}
+});
+
+test("linter_missing_semicolon_ignores_multiline_declarations", () => {
+	const lines = [
+		`**FREE`,
+		`ctl-opt dftactgrp(*no)`,
+		`  actgrp(*new);`,
+		`dcl-f myfile usage(*input)`,
+		`  keyed;`,
+		`dcl-s text`,
+		`  char(10)`,
+		`  inz('a');`,
+		`dcl-ds copy qualified`,
+		`  likeds(text);`,
+		`dcl-ds ext extname('SOMEFILE') qualified`,
+		`end-ds;`,
+		`dcl-ds prog qualified`,
+		`  template;`,
+		`  date char(8)`,
+		`    inz('20260101');`,
+		`end-ds;`,
+		`dcl-pr proc extproc('PROC')`,
+		`end-pr;`,
+		`return;`,
+	].join(`\n`);
+
+	expect(getMissingSemicolonErrors(lines)).toHaveLength(0);
+});
+
+test("linter_missing_semicolon_reports_declaration_followed_by_subfield", () => {
+	const lines = [
+		`**FREE`,
+		`dcl-ds header qualified`,
+		`  a char(1);`,
+		`end-ds;`,
+		`dcl-ds subfields qualified;`,
+		`  date char(8)`,
+		`  time char(6);`,
+		`end-ds;`,
+	].join(`\n`);
+
+	const errors = getMissingSemicolonErrors(lines);
+
+	expect(errors.map(error => error.offset.start)).toEqual([
+		endOfLineOffset(lines, `dcl-ds header qualified`),
+		endOfLineOffset(lines, `  date char(8)`),
+	]);
+});
+
+test("linter_missing_semicolon_ignores_named_compile_time_data", () => {
+	const lines = [
+		`**FREE`,
+		`dcl-s arr char(10) dim(2) ctdata;`,
+		`return;`,
+		`**CTDATA arr`,
+		`first`,
+		`second`,
+	].join(`\n`);
+
+	expect(getMissingSemicolonErrors(lines)).toHaveLength(0);
 });

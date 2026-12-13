@@ -12,7 +12,7 @@
 		"url": "https://github.com/halcyon-tech/vscode-rpgle"
 	},
 	"license": "MIT",
-	"version": "0.33.10-dev.0",
+	"version": "0.33.11-dev.0",
 	"engines": {
 		"vscode": "^1.90.0"
 	},
@@ -34,6 +34,14 @@
 	],
 	"main": "./out/extension",
 	"contributes": {
+		"configurationDefaults": {
+			"[rpgle]": {
+				"outline.collapseItems": "alwaysCollapse"
+			},
+			"[rpg]": {
+				"outline.collapseItems": "alwaysCollapse"
+			}
+		},
 		"configuration": {
 			"title": "RPGLE language tools",
 			"properties": {
@@ -71,6 +79,34 @@
 					"default": 6000,
 					"minimum": 0,
 					"description": "Maximum document size, in lines, for which bracket/block highlighting, mismatch detection and jump-to-matching-block run. Larger members are skipped to keep the editor responsive. Set to 0 to disable the limit."
+				},
+				"vscode-rpgle.outlineCodeBlocks": {
+					"type": "string",
+					"default": "procedures",
+					"enum": [
+						"off",
+						"procedures",
+						"always"
+					],
+					"enumDescriptions": [
+						"Do not show code blocks in the Outline",
+						"Show the code blocks of subprocedures (default)",
+						"Show the code blocks of subprocedures and of the main body"
+					],
+					"description": "Which code blocks (IF, ELSEIF, ELSE, FOR, DOW, DOU, SELECT, WHEN, OTHER, MONITOR, ON-ERROR, ON-EXIT, ...) to show in the Outline."
+				},
+				"vscode-rpgle.fieldMetadataProvider": {
+					"type": "string",
+					"default": "CL",
+					"enum": [
+						"CL",
+						"UDTF"
+					],
+					"enumDescriptions": [
+						"Use the DSPFFD CL command (default)",
+						"Use the FIELD_LIST UDTF (recommended)"
+					],
+					"description": "Choose the provider used to fetch file field definitions when building field reference metadata. UDTF is generally a more streamlined approach when available."
 				},
 				"vscode-rpgle.enableLocalProjectPreparsing": {
 					"type": "boolean",
@@ -255,7 +291,7 @@
 		"cli:dev:rpglint": "cd cli/rpglint && npm run webpack:dev"
 	},
 	"devDependencies": {
-		"@halcyontech/vscode-ibmi-types": "^3.0.13",
+		"@halcyontech/vscode-ibmi-types": "^3.0.17",
 		"@types/node": "^22.x",
 		"@typescript-eslint/eslint-plugin": "^8.70.1",
 		"@typescript-eslint/parser": "^8.70.1",

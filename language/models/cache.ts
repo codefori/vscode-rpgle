@@ -64,6 +64,8 @@ export interface RpgleTypeDetail {
 export default class Cache {
 	keyword: Keywords;
 	sqlReferences: Declaration[];
+	/** SQL cursors declared with `EXEC SQL DECLARE ... CURSOR`. Not part of the RPG symbols. */
+	cursors: Declaration[];
 	includes: IncludeStatement[];
 	parseTree?: { [fileUri: string]: any[] };
 	private symbolRegister: SymbolRegister;
@@ -84,6 +86,7 @@ export default class Cache {
 
 
 		this.sqlReferences = cache.sqlReferences || [];
+		this.cursors = cache.cursors || [];
 		this.includes = cache.includes || [];
 		this.parseTree = cache.parseTree || {};
 	}
