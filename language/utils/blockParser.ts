@@ -108,26 +108,31 @@ export function isInsideOpenDclDsBlock(text: string, lineStart: number): boolean
 	return false;
 }
 
+/**
+ * Whether `offset` is on a compiler directive line (e.g. `/FREE`, `/END-FREE`, `/COPY`, `/IF`, `/ENDIF`),
+ * whose words are not RPG block keywords.
+ * @param text The full text content
+ * @param offset The position to check
+ */
+export function isInCompilerDirective(text: string, offset: number): boolean {
+	// Find the start of the line
+	let lineStart = offset;
+	while (lineStart > 0 && text[lineStart - 1] !== '\n' && text[lineStart - 1] !== '\r') {
+		lineStart--;
+	}
+
+	// Get the text from line start to the offset
+	const lineBeforeOffset = text.substring(lineStart, offset + 1);
+
+	// Check if the line starts with / (compiler directive)
+	return /^\s*\//.test(lineBeforeOffset);
+}
+
 export function findAllBlockMatches(
 	text: string,
 	isInCommentOrString: (text: string, offset: number) => boolean,
 	isInSqlBlock: (text: string, offset: number) => boolean
 ): BlockMatch[] {
-	// Helper function to check if a position is in a compiler directive
-	const isInCompilerDirective = (text: string, offset: number): boolean => {
-		// Find the start of the line
-		let lineStart = offset;
-		while (lineStart > 0 && text[lineStart - 1] !== '\n' && text[lineStart - 1] !== '\r') {
-			lineStart--;
-		}
-
-		// Get the text from line start to the offset
-		const lineBeforeOffset = text.substring(lineStart, offset + 1);
-
-		// Check if the line starts with / (compiler directive)
-		return /^\s*\//.test(lineBeforeOffset);
-	};
-
 	// Helper function to check if a keyword is actually being used as a variable
 	const isVariableContext = (text: string, matchOffset: number, matchLength: number): boolean => {
 		const afterKeyword = text.substring(matchOffset + matchLength);
@@ -203,8 +208,8 @@ export function findAllBlockMatches(
 		if (isInCommentOrString(text, match.index)) continue;
 		// Skip compiler directives (e.g., /END-FREE, /FREE, /COPY)
 		if (isInCompilerDirective(text, match.index)) continue;
-		if (matchWord === 'select' && isInSqlBlock(text, match.index)) continue;
-		if (matchWord === 'for' && isInSqlBlock(text, match.index)) continue;
+		// Inside an EXEC SQL statement every keyword is SQL, not an RPG block (e.g. `cursor for`, `case ... end`)
+		if (isInSqlBlock(text, match.index)) continue;
 
 		// Skip keywords that are actually variables in expression/assignment context
 		// Only check for simple keywords (no hyphens) that could be valid variable names
