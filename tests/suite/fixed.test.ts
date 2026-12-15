@@ -1449,3 +1449,180 @@ test('missing subroutines #443', async () => {
 	expect(subroutines[0].name).toBe('PROCRC');
 	expect(subroutines[1].name).toBe('ADDSUB');
 });
+
+test(`*LIKE DEFINE with length adjustment`, async () => {
+	const lines = [
+		`     FEMPLOYEE  IF   E           K DISK`,
+		`     D wkName          S             10`,
+		`     C                   Z-ADD     0             wkTot             9 2`,
+		`     C     *LIKE         DEFINE    SALARY        BIGSAL           +5`,
+		`     C     *LIKE         DEFINE    SALARY        SAMESAL`,
+		`     C     *LIKE         DEFINE    SALARY        SMALSAL          -2`,
+		`     C     *LIKE         DEFINE    wkName        LONGNAME         +3`,
+		`     C     *LIKE         DEFINE    wkTot         WKTOT2           +1`,
+		`     C     *LIKE         DEFINE    LATERFLD      LATERW           +5`,
+		`     C                   Z-ADD     0             LATERFLD         10 4`,
+		`     C                   EVAL      BIGSAL = SALARY * 2`,
+	].join(`\n`);
+
+	const cache = assertCache(await parser.getDocs(uri, lines, { ignoreCache: true, withIncludes: true, collectReferences: true }));
+
+	const salary = assertFound(cache.find(`SALARY`), `SALARY`);
+	expect(salary.keyword[`PACKED`]).toBe(`9:2`);
+
+	const bigSal = assertFound(cache.find(`BIGSAL`), `BIGSAL`);
+	expect(bigSal.keyword[`CHAR`]).toBeUndefined();
+	expect(bigSal.keyword[`PACKED`]).toBe(`14:2`);
+	expect(bigSal.references.length).toBe(2);
+
+	const sameSal = assertFound(cache.find(`SAMESAL`), `SAMESAL`);
+	expect(sameSal.keyword[`PACKED`]).toBe(`9:2`);
+
+	const smalSal = assertFound(cache.find(`SMALSAL`), `SMALSAL`);
+	expect(smalSal.keyword[`PACKED`]).toBe(`7:2`);
+
+	const longName = assertFound(cache.find(`LONGNAME`), `LONGNAME`);
+	expect(longName.keyword[`CHAR`]).toBe(`13`);
+
+	const wkTot2 = assertFound(cache.find(`WKTOT2`), `WKTOT2`);
+	expect(wkTot2.keyword[`PACKED`]).toBe(`10:2`);
+
+	// Referenced field is defined after the *LIKE DEFINE: resolved at the end of the parse
+	const laterW = assertFound(cache.find(`LATERW`), `LATERW`);
+	expect(laterW.keyword[`PACKED`]).toBe(`15:4`);
+});
+
+test(`*LIKE DEFINE chained through a pending *LIKE DEFINE`, async () => {
+	const lines = [
+		`     C     *LIKE         DEFINE    LATER         BFLD             +2`,
+		`     C                   Z-ADD     0             LATER             5 0`,
+		`     C     *LIKE         DEFINE    BFLD          CFLD             +3`,
+	].join(`\n`);
+
+	const cache = assertCache(await parser.getDocs(uri, lines, { ignoreCache: true, withIncludes: true }));
+
+	const bFld = assertFound(cache.find(`BFLD`), `BFLD`);
+	expect(bFld.keyword[`PACKED`]).toBe(`7:0`);
+
+	// BFLD was still pending when CFLD was declared: CFLD must keep BFLD's +2 as well as its own +3
+	const cFld = assertFound(cache.find(`CFLD`), `CFLD`);
+	expect(cFld.keyword[`PACKED`]).toBe(`10:0`);
+});
+
+test(`*LIKE DEFINE numeric format and varying fields`, async () => {
+	const lines = [
+		`     H   DFTACTGRP(*NO) ACTGRP(*CALLER) OPTION(*SRCSTMT:*NODEBUGIO)`,
+		``,
+		`     D zoner           S              3S 2`,
+		`     D packer          S              7P 2`,
+		`     D varch           S             10A   Varying`,
+		`     D char            S             12A`,
+		`     D`,
+		`     C     *LIKE         DEFINE    zoner         NewZone1         +3`,
+		`     C     *LIKE         DEFINE    packer        NewPacked1       +7`,
+		`     C     *LIKE         DEFINE    zoner         NewZone2`,
+		`     C     *LIKE         DEFINE    packer        NewPacked2`,
+		`     C     *LIKE         DEFINE    varch         NewVar`,
+		`     C     *LIKE         DEFINE    char          NewChar`,
+		`     C                   MOVE      *ON           *INLR`,
+		`     C                   return`,
+	].join(`\n`);
+
+	const cache = assertCache(await parser.getDocs(uri, lines, { ignoreCache: true, withIncludes: true }));
+
+	// Standalone numeric fields defined by *LIKE DEFINE are packed
+	const newZone1 = assertFound(cache.find(`NewZone1`), `NewZone1`);
+	expect(newZone1.keyword).toEqual({ PACKED: `6:2` });
+
+	const newPacked1 = assertFound(cache.find(`NewPacked1`), `NewPacked1`);
+	expect(newPacked1.keyword).toEqual({ PACKED: `14:2` });
+
+	const newZone2 = assertFound(cache.find(`NewZone2`), `NewZone2`);
+	expect(newZone2.keyword).toEqual({ PACKED: `3:2` });
+
+	const newPacked2 = assertFound(cache.find(`NewPacked2`), `NewPacked2`);
+	expect(newPacked2.keyword).toEqual({ PACKED: `7:2` });
+
+	// The length entry of a varying field excludes the 2-byte length prefix
+	const varch = assertFound(cache.find(`varch`), `varch`);
+	expect(varch.keyword[`VARCHAR`]).toBe(`10`);
+
+	// A varying field cannot be the source of *LIKE DEFINE (RNF7562): no type is given
+	const newVar = assertFound(cache.find(`NewVar`), `NewVar`);
+	expect(newVar.keyword).toEqual({});
+
+	const newChar = assertFound(cache.find(`NewChar`), `NewChar`);
+	expect(newChar.keyword).toEqual({ CHAR: `12` });
+});
+
+test(`*LIKE DEFINE completes an untyped data structure subfield as zoned`, async () => {
+	// Matches the compiler cross-reference: SUBFLD S(8,2), SAMEZ S(7,2), DIFFCH A(10) (RNF0515)
+	const lines = [
+		`     H DFTACTGRP(*NO) ACTGRP(*CALLER)`,
+		`     D packer          S              7P 2`,
+		`     D myDs            DS`,
+		`     D  subFld`,
+		`     D  sameZ                         7S 2`,
+		`     D  diffCh                       10A`,
+		`     C     *LIKE         DEFINE    packer        subFld           +1`,
+		`     C     *LIKE         DEFINE    packer        sameZ`,
+		`     C     *LIKE         DEFINE    packer        diffCh`,
+		`     C                   SETON                                        LR`,
+	].join(`\n`);
+
+	const cache = assertCache(await parser.getDocs(uri, lines, { ignoreCache: true, withIncludes: true }));
+
+	const myDs = assertFound(cache.find(`myDs`), `myDs`);
+
+	// A subfield declared without a type gets it from *LIKE DEFINE, in zoned format
+	const subFld = assertFound(myDs.subItems.find(sub => sub.name === `subFld`), `subFld`);
+	expect(subFld.keyword).toEqual({ ZONED: `8:2` });
+
+	// A subfield fully defined on the D-spec keeps its format
+	const sameZ = assertFound(myDs.subItems.find(sub => sub.name === `sameZ`), `sameZ`);
+	expect(sameZ.keyword).toEqual({ ZONED: `7:2` });
+
+	// A conflicting data type is a compile error (RNF0515) that defaults to the previous definition
+	const diffCh = assertFound(myDs.subItems.find(sub => sub.name === `diffCh`), `diffCh`);
+	expect(diffCh.keyword).toEqual({ CHAR: `10` });
+});
+
+test(`*LIKE DEFINE of integer and binary fields`, async () => {
+	// Matches the compiler cross-reference: NEWINT P(10,0), NEWUNS P(5,0), NEWBIN P(9,0), NEWINTP P(12,0)
+	const lines = [
+		`     H DFTACTGRP(*NO) ACTGRP(*CALLER)`,
+		`     D intFld          S             10I 0`,
+		`     D unsFld          S              5U 0`,
+		`     D binFld          S              9B 0`,
+		`     C     *LIKE         DEFINE    intFld        NewInt`,
+		`     C     *LIKE         DEFINE    unsFld        NewUns`,
+		`     C     *LIKE         DEFINE    binFld        NewBin`,
+		`     C     *LIKE         DEFINE    intFld        NewIntP          +2`,
+		`     C                   SETON                                        LR`,
+	].join(`\n`);
+
+	const cache = assertCache(await parser.getDocs(uri, lines, { ignoreCache: true, withIncludes: true }));
+
+	expect(assertFound(cache.find(`NewInt`), `NewInt`).keyword).toEqual({ PACKED: `10:0` });
+	expect(assertFound(cache.find(`NewUns`), `NewUns`).keyword).toEqual({ PACKED: `5:0` });
+	expect(assertFound(cache.find(`NewBin`), `NewBin`).keyword).toEqual({ PACKED: `9:0` });
+	expect(assertFound(cache.find(`NewIntP`), `NewIntP`).keyword).toEqual({ PACKED: `12:0` });
+});
+
+test(`*LIKE DEFINE resolves factor 2 in the subprocedure scope`, async () => {
+	const lines = [
+		`     H NOMAIN`,
+		`     D Base            S              5A`,
+		`     P MyProc          B`,
+		`     D Base            S             15A`,
+		`     C     *LIKE         DEFINE    Base          Copy             +2`,
+		`     P                 E`,
+	].join(`\n`);
+
+	const cache = assertCache(await parser.getDocs(uri, lines, { ignoreCache: true, withIncludes: true }));
+
+	const myProc = assertFound(cache.find(`MyProc`), `MyProc`);
+	const copy = assertFound(myProc.scope?.find(`Copy`), `Copy`);
+	expect(copy.keyword).toEqual({ CHAR: `17` });
+	expect(cache.find(`Copy`)).toBeUndefined();
+});

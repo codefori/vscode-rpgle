@@ -84,6 +84,58 @@ export function parseCLine(lineNumber: number, lineIndex: number, content: strin
 	};
 }
 
+const LIKE_NUMERIC_TYPES = [`PACKED`, `ZONED`, `BINDEC`, `INT`, `UNS`];
+const LIKE_ADJUSTABLE_TYPES = [`CHAR`, `UCS2`, `GRAPH`, ...LIKE_NUMERIC_TYPES];
+const LIKE_TYPES = [...LIKE_ADJUSTABLE_TYPES, `IND`, `DATE`, `TIME`, `TIMESTAMP`, `POINTER`];
+/** Types that the compiler rejects as factor 2 of `*LIKE DEFINE` (e.g. RNF7562 for varying fields) */
+const LIKE_INVALID_TYPES = [`VARCHAR`, `VARUCS2`, `VARGRAPH`, `FLOAT`];
+
+/**
+ * Whether the keywords already give the field a data type
+ */
+export function hasDataType(keywords: Keywords): boolean {
+	return Object.keys(keywords).some(key => {
+		const upper = key.toUpperCase();
+		return LIKE_TYPES.includes(upper) || LIKE_INVALID_TYPES.includes(upper);
+	});
+}
+
+/**
+ * Builds the type keywords for a `*LIKE DEFINE` result field, given the keywords
+ * of the referenced field and the optional length adjustment (e.g. `+5`, `-2`).
+ *
+ * Numeric fields (packed, zoned, binary, integer, unsigned) are defined in zoned format
+ * when the result field is a data structure subfield, and in packed format otherwise,
+ * with the number of digits as length (e.g. `10I 0` becomes `10P 0`).
+ *
+ * Returns undefined when the referenced field has no known type yet,
+ * and null when the referenced field cannot be used by `*LIKE DEFINE`.
+ */
+export function getLikeDefineType(referenceKeywords: Keywords, adjustment?: string, isSubfield = false): Keywords | null | undefined {
+	const keys = Object.keys(referenceKeywords);
+	if (keys.some(key => LIKE_INVALID_TYPES.includes(key.toUpperCase()))) return null;
+
+	const sourceType = keys.find(key => LIKE_TYPES.includes(key.toUpperCase()));
+	if (!sourceType) return;
+
+	const value = referenceKeywords[sourceType];
+	if (typeof value !== `string`) return { [sourceType]: value };
+
+	const isNumeric = LIKE_NUMERIC_TYPES.includes(sourceType.toUpperCase());
+	const type = isNumeric ? (isSubfield ? `ZONED` : `PACKED`) : sourceType;
+
+	let [length, decimals] = value.split(`:`);
+	if (isNumeric && decimals === undefined) decimals = `0`;
+
+	const delta = adjustment ? parseInt(adjustment.replace(/\s/g, ``)) : NaN;
+	if (!isNaN(delta) && LIKE_ADJUSTABLE_TYPES.includes(sourceType.toUpperCase())) {
+		const newLength = parseInt(length) + delta;
+		if (!isNaN(newLength)) length = String(newLength);
+	}
+
+	return { [type]: decimals !== undefined ? `${length}:${decimals}` : length };
+}
+
 export function parseDLine(lineNumber: number, lineIndex: number, content: string) {
 	content = content.padEnd(80);
 	const longForm = content.substring(6).trimEnd();
@@ -171,7 +223,11 @@ export function getPrettyType(lineData: { type: string, keywords: Keywords, len:
 		case `A`:
 			if (Number(lineData.keywords[`VARYING`]) >= 0) {
 				outType = `Varchar`;
-				length -= 2;
+				// In from/to notation the length includes the 2-byte length prefix,
+				// while a length entry is already the maximum length of the data
+				if (lineData.pos) {
+					length -= 2;
+				}
 			} else {
 				outType = `Char`;
 			}
