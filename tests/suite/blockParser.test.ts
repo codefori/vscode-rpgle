@@ -193,6 +193,19 @@ end;`;
 			expect(matches[1].word).to.equal('end');
 		});
 
+		it('should skip every block keyword inside SQL blocks', () => {
+			const code = [
+				`if wKey <> '';`,
+				`  exec sql declare c1 cursor for select A from T for update;`,
+				`  exec sql`,
+				`    select case when A = 1 then 'X' else 'Y' end`,
+				`      into :wKey from T;`,
+				`endif;`,
+			].join('\n');
+			const matches = findAllBlockMatches(code, isInCommentOrString, isInSqlBlock);
+			expect(matches.map(m => m.word)).toEqual(['if', 'endif']);
+		});
+
 		it('should find all IF variants', () => {
 			const code = `ifeq x y;
 endif;

@@ -1,7 +1,8 @@
 import { FoldingRange, FoldingRangeParams, FoldingRangeKind } from 'vscode-languageserver';
+import { TextDocument } from 'vscode-languageserver-textdocument';
 import { documents } from '.';
-import { isInSqlBlock, isInCommentOrString } from '../../../../language/utils/sqlDetection';
-import { RPGLE_BLOCK_PAIRS, BlockPair, isSingleLineDclDs } from '../../../../language/utils/blockParser';
+import { createSqlBlockChecker, isInCommentOrString } from '../../../../language/utils/sqlDetection';
+import { RPGLE_BLOCK_PAIRS, BlockPair, isSingleLineDclDs, isInCompilerDirective } from '../../../../language/utils/blockParser';
 import { ParserFactory } from '../../../../language/parserFactory';
 
 // Provides folding ranges for RPGLE code blocks
@@ -12,6 +13,13 @@ export default function foldingRangeProvider(params: FoldingRangeParams): Foldin
 	const document = documents.get(params.textDocument.uri);
 	if (!document) return [];
 
+	return getFoldingRanges(document);
+}
+
+/**
+ * Builds the folding ranges of the RPGLE blocks (procedures, data structures, control flow...) of `document`.
+ */
+export function getFoldingRanges(document: Pick<TextDocument, `getText` | `positionAt`>): FoldingRange[] {
 	const text = document.getText();
 	const foldingRanges: FoldingRange[] = [];
 
@@ -39,14 +47,21 @@ export default function foldingRangeProvider(params: FoldingRangeParams): Foldin
 	let match;
 	regex.lastIndex = 0;
 
+	// Scans the text once, to tell whether an offset is inside an embedded SQL statement
+	const isInSql = createSqlBlockChecker(text);
+
 	while ((match = regex.exec(text)) !== null) {
 		const matchWord = match[0].toLowerCase();
 
 		// Skip matches inside comments or strings
 		if (isInCommentOrString(text, match.index)) continue;
 
-		// Skip SELECT if inside SQL block
-		if (matchWord === 'select' && isInSqlBlock(text, match.index)) continue;
+		// Skip compiler directives (e.g. /END-FREE, /IF, /ENDIF): their words are not RPG blocks
+		if (isInCompilerDirective(text, match.index)) continue;
+
+		// Skip every keyword inside an EXEC SQL statement: there it is SQL, not an RPG block
+		// (e.g. `declare c1 cursor for`, `for update`, `select`, `case ... end`)
+		if (isInSql(match.index)) continue;
 
 		const line = document.positionAt(match.index).line;
 		matches.push({
