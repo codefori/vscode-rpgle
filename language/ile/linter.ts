@@ -7,6 +7,7 @@ import { ErrorType, IssueRange, Rules, SelectBlock } from "./parserTypes";
 import Declaration from "../models/declaration";
 import { IRange, Token } from "./types";
 import { NO_NAME } from "./statement";
+import { isFullyFreeSource, maskMixedSource, MIXED_FREE_START, getUnsafeIndentReason, MixedSourceView, touchesMaskedText } from "./mixedSource";
 
 const BANNED_FROM_INCLUDES: (`NoUnreferenced`)[] = [`NoUnreferenced`];
 const INCLUDE_EXTENSIONS = [`rpgleinc`, `rpgleh`];
@@ -58,11 +59,42 @@ const skipRules = {
 	singleRules: 3, // Skips rule check
 };
 
-type IndentError = {
+export type IndentError = {
   line: number,
   expectedIndent: number,
   currentIndent: number,
+  /** Set when the indentation cannot be fixed automatically without breaking the line (mixed sources only). */
+  unfixableReason?: string,
 };
+
+/** Replace the characters `start`-`end` of `line` (zero-based) with `newText`. */
+export type IndentEdit = { line: number, start: number, end: number, newText: string };
+
+/**
+ * The edits that fix the indentation errors, skipping those that can't be fixed safely.
+ * In a mixed source, columns 1-7 (sequence number, spec, comment) are never touched:
+ * edits start at `indentBase`, unless the line starts left of it (e.g. a `//` comment in column 7).
+ */
+export function getIndentEdits(indentErrors: IndentError[], indentBase: number): IndentEdit[] {
+	return indentErrors
+		.filter(error => !error.unfixableReason)
+		.map(error => {
+			const start = Math.min(indentBase, error.currentIndent);
+			return { line: error.line, start, end: error.currentIndent, newText: ``.padEnd(error.expectedIndent - start, ` `) };
+		});
+}
+
+/**
+ * Mixed sources only: whether a statement starts before the first line break of the source and spans
+ * several lines without a blank line in it. In a `**FREE` source the `**FREE` line always comes first;
+ * a statement with a blank line in it is a merged statement (e.g. a missing `;`), skipped as usual.
+ */
+function startsBeforeAnyNewline(tokens: Token[], content: string) {
+	const first = tokens.find(token => token.type !== `newline`);
+	if (!first || content.substring(0, first.range.start).includes(`\n`)) return false;
+
+	return !tokens.some((token, i) => token.type === `newline` && tokens[i + 1]?.type === `newline`);
+}
 
 type DeclarationBlockType = `DCL-DS` | `DCL-PR` | `DCL-PI` | `DCL-ENUM`;
 
@@ -168,6 +200,13 @@ const DECLARATION_KEYWORDS = new Set([
 	`FLTDIV`, `FORMSALIGN`, `FTRANS`, `GENLVL`, `INDENT`, `INTPREC`, `LANGID`, `MAIN`, `NOMAIN`, `OPENOPT`, `OPTIMIZE`,
 	`OPTION`, `PRFDTA`, `REQPREXP`, `SRTSEQ`, `STGMDL`, `TEXT`, `THREAD`, `TRUNCNBR`, `USRPRF`, `VALIDATE`,
 ]);
+
+/**
+ * Free-form statements that open/close a block, for the mixed-source block stack. Statements that
+ * both close and open (ELSE, WHEN, ON-ERROR...) stay in the same block and are not listed.
+ */
+const FREE_BLOCK_OPENERS = [`IF`, `FOR`, `FOR-EACH`, `DOW`, `DOU`, `MONITOR`, `BEGSR`, `SELECT`, `DCL-PROC`, `DCL-PI`, `DCL-PR`, `DCL-DS`, `DCL-ENUM`];
+const FREE_BLOCK_CLOSERS = [`ENDIF`, `ENDFOR`, `ENDDO`, `ENDMON`, `ENDSR`, `ENDSL`, `END-PROC`, `END-PI`, `END-PR`, `END-DS`, `END-ENUM`];
 
 /** Declaration blocks (DCL-xx ... END-xx) tracked by the missing semicolon check. */
 const SEMICOLON_DECLARATION_BLOCKS = [`DS`, `PR`, `PI`, `ENUM`];
@@ -386,9 +425,32 @@ export default class Linter {
 		return errorText[error];
 	}
 
-	static getErrors(data: { uri: string, content: string, availableIncludes?: string[] }, rules: Rules, globalScope?: Cache): { indentErrors: IndentError[], errors: IssueRange[], doc: Document } {
+	/**
+	 * @param data.mixedSource When true and the source is not `**FREE`, only the free-form lines
+	 * (columns 8-80) are checked. Fixed-format specs are ignored, apart from the nesting they open/close.
+	 * @returns `indentBase` is the column (zero-based) indentation is measured from: 0 for `**FREE`, 7 for mixed sources.
+	 */
+	static getErrors(data: { uri: string, content: string, availableIncludes?: string[], mixedSource?: boolean }, rules: Rules, globalScope?: Cache): { indentErrors: IndentError[], errors: IssueRange[], doc: Document, indentBase: number } {
 		const indentEnabled = rules.indent !== undefined;
 		const indent = rules.indent || 2;
+
+		const originalContent = data.content;
+		let mixedView: MixedSourceView | undefined;
+		if (data.mixedSource && !isFullyFreeSource(data.content)) {
+			mixedView = maskMixedSource(data.content);
+			// Same offsets and lines as the original, so everything below works on the free-form view
+			data = { ...data, content: mixedView.content };
+		}
+		const indentBase = mixedView ? MIXED_FREE_START : 0;
+		// Blocks opened/closed by fixed-format lines, in line order
+		const fixedBlockEvents = mixedView ? [...mixedView.fixedBlockEvents.entries()].sort((a, b) => a[0] - b[0]) : [];
+		let fixedBlockEventIndex = 0;
+		/**
+		 * Mixed sources only: the blocks open in either format, innermost last. A block can be opened in
+		 * one format and closed in the other, so closing a block removes the levels it really opened
+		 * (e.g. a plain fixed `END` after a `SELECT`, or a fixed `P ... E` after a free `ON-EXIT`).
+		 */
+		const openBlocks: { levels: number, procedure?: boolean, caseGroup?: boolean }[] = [];
 
 		let uriExtension = (data.uri.split('.').pop() || ``).toLowerCase();
 		if (uriExtension.includes(`?`)) {
@@ -425,7 +487,7 @@ export default class Linter {
 
     const errors: IssueRange[] = [];
 
-    let expectedIndent = 0;
+    let expectedIndent = indentBase;
     let currentIndent = 0;
 
     let skipIndentCheck = false;
@@ -482,6 +544,39 @@ export default class Linter {
     	const firstValue = firstToken.value || ``;
     	lineNumber = docStatement.range.line;
     	currentIndent = docStatement.indent;
+
+    	if (mixedView) {
+    		// The statement splitter measures indentation from the previous newline, which the first
+    		// statement of a source doesn't have (it then reports 0). Measure from the line start instead.
+    		// A negative indent is kept: it marks a merged statement that the rules below skip.
+    		// The exception is a statement spanning several lines with no newline before it (it starts on the
+    		// first line of code): its indent is measured from a newline inside it, so it's negative too.
+    		if (currentIndent < 0 && startsBeforeAnyNewline(docStatement.tokens, data.content)) {
+    			currentIndent = 0;
+    		}
+    		if (currentIndent >= 0) {
+    			const maskedLine = mixedView.maskedLines[lineNumber] || ``;
+    			currentIndent = maskedLine.length - maskedLine.trimStart().length;
+    		}
+
+    		// Apply the blocks opened/closed by the fixed-format lines between the previous statement and this one
+    		while (fixedBlockEventIndex < fixedBlockEvents.length && fixedBlockEvents[fixedBlockEventIndex][0] < lineNumber) {
+    			const event = fixedBlockEvents[fixedBlockEventIndex][1];
+    			if (event.type === `open`) {
+    				openBlocks.push({ levels: event.levels, procedure: event.procedure });
+    				expectedIndent += event.levels * indent;
+    			} else if (event.type === `case`) {
+    				// A group of CASxx lines is one block without indentation
+    				if (!openBlocks[openBlocks.length - 1]?.caseGroup) openBlocks.push({ levels: 0, caseGroup: true });
+    			} else {
+    				const block = openBlocks.pop();
+    				expectedIndent -= (block ? block.levels : event.levels) * indent;
+    				if (event.procedure || block?.procedure) inOnExit = false;
+    			}
+    			fixedBlockEventIndex++;
+    		}
+    		expectedIndent = Math.max(indentBase, expectedIndent);
+    	}
 
     	const checkRules = ruleCount > 0 && ![skipRules.single, skipRules.singleRules].includes(currentRule);
 
@@ -1327,6 +1422,11 @@ export default class Linter {
     			skipIndentCheck = [skipRules.singleIndent, skipRules.single].includes(currentRule);
     		}
 
+    		// In a mixed source, directives must keep their `/` in column 7
+    		if (mixedView && mixedView.directiveLines.has(lineNumber)) {
+    			skipIndentCheck = true;
+    		}
+
     		// We don't report lint issues for a statement that is on the same line as the last statement
     		// While this isn't technically possible in RPG, we still check it because it's not an indent error
 
@@ -1351,16 +1451,35 @@ export default class Linter {
     						inOnExit = false;
     						expectedIndent -= indent;
     					}
+
+    					if (mixedView) {
+    						if (FREE_BLOCK_CLOSERS.includes(opcode)) openBlocks.pop();
+    						// An unbalanced close (e.g. a block opened in a /COPY member) can't go left of column 8
+    						expectedIndent = Math.max(indentBase, expectedIndent);
+    					}
     				}
 
     				if (currentIndent !== expectedIndent) {
-    					indentErrors.push({
+    					const indentError: IndentError = {
     						line: lineNumber,
     						expectedIndent,
     						currentIndent
-    					});
+    					};
+
+    					if (mixedView) {
+    						const unfixableReason = getUnsafeIndentReason(
+    							mixedView.lines[lineNumber] || ``,
+    							mixedView.maskedLines[lineNumber] || ``,
+    							currentIndent,
+    							expectedIndent - currentIndent
+    						);
+    						if (unfixableReason) indentError.unfixableReason = unfixableReason;
+    					}
+
+    					indentErrors.push(indentError);
     				}
 
+    				const indentBeforeOpening = expectedIndent;
     				if ([
     					`IF`, `ELSE`, `ELSEIF`, `FOR`, `FOR-EACH`, `DOW`, `DOU`, `MONITOR`, `ON-ERROR`, `ON-EXCP`, `ON-EXIT`, `BEGSR`, `SELECT`, `WHEN`, `WHEN-IS`, `WHEN-IN`, `OTHER`, `DCL-PROC`, `DCL-PI`, `DCL-PR`, `DCL-DS`, `DCL-ENUM`
     				].includes(opcode)) {
@@ -1393,6 +1512,17 @@ export default class Linter {
     						expectedIndent += indent;
     				}
 
+    				// Mixed sources: remember the block this statement opened (ELSE, WHEN... stay in theirs)
+    				if (mixedView && expectedIndent > indentBeforeOpening) {
+    					const levels = (expectedIndent - indentBeforeOpening) / indent;
+    					const innermost = openBlocks[openBlocks.length - 1];
+    					if (opcode === `ON-EXIT` && innermost) {
+    						// ON-EXIT adds a level to its procedure, which its end must remove too
+    						innermost.levels += levels;
+    					} else if (FREE_BLOCK_OPENERS.includes(opcode)) {
+    						openBlocks.push({ levels, procedure: opcode === `DCL-PROC` });
+    					}
+    				}
     			}
 
     			// Reset the rule back.
@@ -1567,8 +1697,11 @@ export default class Linter {
 
     return {
     	indentErrors,
-    	errors,
-    	doc
+    	// In a mixed source, some rules (e.g. those using the parser's references) can point at fixed-format code.
+    	// Those were blanked out: drop anything touching them so it is never reported or "fixed".
+    	errors: mixedView ? errors.filter(error => !touchesMaskedText(mixedView!, originalContent, error.offset)) : errors,
+    	doc,
+    	indentBase
     };
 	}
 }
