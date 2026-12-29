@@ -118,3 +118,33 @@ test("dspffd alias mode emits only system name when alias equals system name", (
 	expect(recordFormats[0].subItems.length).toBe(1);
 	expect(recordFormats[0].subItems[0].name).toBe("SYSNAME");
 });
+
+test("dspffd varying field length excludes the 2-byte length prefix", () => {
+	const data = [
+		{
+			WHNAME: "VARFMT",
+			WHFLDE: "VARFLD",
+			WHFLDT: "A",
+			WHFLDB: 12,
+			WHFLDD: 0,
+			WHFLDP: 0,
+			WHFTXT: "",
+			WHVARL: "Y",
+		},
+		{
+			WHNAME: "VARFMT",
+			WHFLDE: "CHARFLD",
+			WHFLDT: "A",
+			WHFLDB: 12,
+			WHFLDD: 0,
+			WHFLDP: 0,
+			WHFTXT: "",
+			WHVARL: "N",
+		}
+	];
+
+	const [recordFormat] = dspffdToRecordFormats(data);
+
+	expect(recordFormat.subItems[0].keyword).toEqual({ VARCHAR: "10" });
+	expect(recordFormat.subItems[1].keyword).toEqual({ CHAR: "12" });
+});
