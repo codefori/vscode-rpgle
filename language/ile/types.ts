@@ -14,3 +14,6 @@ export interface Token {
   type: string;
   range: IRangeWithLine;
 }
+
+/** A token that always has a value, such as those read from fixed-format columns */
+export type ValueToken = Token & { value: string };

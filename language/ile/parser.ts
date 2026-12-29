@@ -5,7 +5,7 @@ import Declaration from "../models/declaration";
 
 import oneLineTriggers from "../models/oneLineTriggers";
 import { parseFLine, parseCLine, parsePLine, parseDLine, getPrettyType, prettyTypeFromDSpecTokens, parseISpec, prettyTypeFromISpecTokens, getLikeDefineType, hasDataType } from "../models/fixed";
-import { Token } from "./types";
+import { Token, ValueToken } from "./types";
 import { Keywords } from "./parserTypes";
 import { NO_NAME } from "./statement";
 import type { tablePromise, includeFilePromise, IncludeFetchResult } from "../parserFactory";
@@ -241,11 +241,13 @@ export default class Parser {
 		const resolveLikeDefine = (refName: string, lookupScopes: Cache[], adjustment: string | undefined, isSubfield: boolean): Keywords | null | undefined => {
 			let name = refName;
 			let scopesInView = lookupScopes;
-			// Follow LIKE chains (e.g. D-spec LIKE keyword) a few levels deep
-			for (let depth = 0; depth < 5; depth++) {
+			// Follow LIKE chains (e.g. D-spec LIKE keyword) down to the base field, stopping if they loop
+			const visited = new Set<Declaration>();
+			while (true) {
 				const found = findInScopesAt(scopesInView, name);
-				if (!found) return;
+				if (!found || visited.has(found.def)) return;
 				const ref = found.def;
+				visited.add(ref);
 				// A LIKE keyword is resolved where its field is declared: a global field
 				// referencing `Base` gets the global `Base`, even when a subprocedure redefines it
 				scopesInView = scopesInView.slice(0, found.scopeIndex + 1);
@@ -1778,7 +1780,7 @@ export default class Parser {
 
 								const isLikeDefine = cSpec.opcode?.value === `DEFINE` && cSpec.factor1?.value.toUpperCase() === `*LIKE`;
 
-								const defineCalcField = (result: Token, keyword: Keywords) => {
+								const defineCalcField = (result: ValueToken, keyword: Keywords) => {
 									currentSub = new Declaration(`variable`);
 									currentSub.name = result.value;
 									currentSub.keyword = keyword;

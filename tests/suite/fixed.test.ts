@@ -1825,3 +1825,37 @@ test(`*LIKE DEFINE inherits date and time formats but not the CCSID`, async () =
 	expect(keywordOf(`NewUcsC`)).toEqual({ UCS2: `12` });
 	expect(keywordOf(`NewCharC`)).toEqual({ CHAR: `12` });
 });
+
+
+test(`*LIKE DEFINE follows LIKE chains of any length`, async () => {
+	const lines = [
+		`     D Base            S              5A`,
+		`     D A1              S                   LIKE(Base)`,
+		...Array.from({ length: 9 }, (_, i) => `     D ${`A${i + 2}`.padEnd(16)}S                   LIKE(A${i + 1})`),
+		`     C     *LIKE         DEFINE    A4            New4             +2`,
+		`     C     *LIKE         DEFINE    A5            New5             +2`,
+		`     C     *LIKE         DEFINE    A10           New10            +2`,
+	].join(`\n`);
+
+	const cache = assertCache(await parser.getDocs(uri, lines, { ignoreCache: true, withIncludes: true }));
+
+	for (const name of [`New4`, `New5`, `New10`]) {
+		expect(assertFound(cache.find(name), name).keyword).toEqual({ CHAR: `7` });
+	}
+});
+
+test(`*LIKE DEFINE stops on circular LIKE references`, async () => {
+	const lines = [
+		`     D SelfRef         S                   LIKE(SelfRef)`,
+		`     D LoopA           S                   LIKE(LoopB)`,
+		`     D LoopB           S                   LIKE(LoopA)`,
+		`     C     *LIKE         DEFINE    SelfRef       NewSelf          +2`,
+		`     C     *LIKE         DEFINE    LoopA         NewLoop`,
+	].join(`\n`);
+
+	const cache = assertCache(await parser.getDocs(uri, lines, { ignoreCache: true, withIncludes: true }));
+
+	// No base type to take: the reference is left as is
+	expect(assertFound(cache.find(`NewSelf`), `NewSelf`).keyword).toEqual({ LIKE: `SelfRef` });
+	expect(assertFound(cache.find(`NewLoop`), `NewLoop`).keyword).toEqual({ LIKE: `LoopA` });
+});

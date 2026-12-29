@@ -1,8 +1,8 @@
 import Parser from "../ile/parser";
 import { Keywords } from "../ile/parserTypes";
-import { Token } from "../ile/types";
+import { Token, ValueToken } from "../ile/types";
 
-function calculateToken(lineNumber: number, startingPos: number, value: string, type?: string): Token | undefined {
+function calculateToken(lineNumber: number, startingPos: number, value: string, type?: string): ValueToken | undefined {
 	let resultValue = value.trim();
 
 	if (resultValue === ``) {
