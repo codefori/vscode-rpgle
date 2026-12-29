@@ -27,6 +27,7 @@ import { registerCommands } from './commands';
 import { setLanguageSettings } from './language/config';
 import { fieldListChecker } from '../../../language/components/field_list';
 import { initRpgleOutput, logError, logInfo } from '../../../language/components/logger';
+import { closeRpgleSqlJob, openRpgleSqlJob } from '../../../language/components/dedicatedSqlJob';
 
 let client: LanguageClient;
 let fieldListRegistered = false;
@@ -132,8 +133,18 @@ export function activate(context: ExtensionContext) {
 		if (instance && base) {
 			// When the connection is established
 			instance.subscribe(context, "connected", "vscode-rpgle", () => {
+				openRpgleSqlJob(instance.getConnection());
 				clearTableCache(client);
 			});
+
+			instance.subscribe(context, "disconnected", "vscode-rpgle", () => {
+				closeRpgleSqlJob();
+			});
+
+			// Code for IBM i may have connected before this extension subscribed.
+			if (instance.getConnection()) {
+				openRpgleSqlJob(instance.getConnection());
+			}
 
 			// When the library list changes
 			context.subscriptions.push(
@@ -163,9 +174,10 @@ export function activate(context: ExtensionContext) {
 	// context.subscriptions.push(...initBuilder(client));
 }
 
-export function deactivate(): Thenable<void> | undefined {
-	if (!client) {
-		return undefined;
+export async function deactivate(): Promise<void> {
+	await closeRpgleSqlJob();
+
+	if (client) {
+		await client.stop();
 	}
-	return client.stop();
 }
