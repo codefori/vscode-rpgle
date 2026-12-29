@@ -1,4 +1,4 @@
-import { commands, DecorationOptions, ExtensionContext, Range, Selection, TextDocument, ThemeColor, window, workspace } from 'vscode';
+import { CodeLens, commands, ConfigurationTarget, DecorationOptions, EventEmitter, ExtensionContext, languages, Range, Selection, TextDocument, ThemeColor, window, workspace } from 'vscode';
 import * as Configuration from "../configuration";
 import { loadBase } from '../base';
 import { isIleFileByUri, isOpmFileByUri } from '../../../../language/utils/fileRouting';
@@ -20,6 +20,31 @@ const outlineBar = window.createTextEditorDecorationType({});
 let rulerEnabled = Configuration.get(Configuration.RULER_ENABLED_BY_DEFAULT) || false;
 let currentEditorLine = -1;
 let overlayRevision = 0;
+
+/**
+ * Where the ruler is shown:
+ * - `above`/`below`: drawn over the line above/below the cursor line (that line is hidden)
+ * - `codeLens`: inserted as a CodeLens above the cursor line, so no line is hidden
+ */
+type RulerPosition = `above` | `below` | `codeLens`;
+
+function getRulerPosition(): RulerPosition {
+	const position = Configuration.get<string>(Configuration.RULER_POSITION);
+	return position === `below` || position === `codeLens` ? position : `above`;
+}
+
+/** The ruler currently shown as a CodeLens, if any. */
+let codeLensRuler: { uri: string, line: number, text: string } | undefined;
+const codeLensRulerChanged = new EventEmitter<void>();
+
+function setCodeLensRuler(ruler: typeof codeLensRuler) {
+	if (ruler?.uri === codeLensRuler?.uri && ruler?.line === codeLensRuler?.line && ruler?.text === codeLensRuler?.text) {
+		return;
+	}
+
+	codeLensRuler = ruler;
+	codeLensRulerChanged.fire();
+}
 
 import { SpecFieldDef, SpecFieldValue, SpecRulers, specs, opmSpecs, opmSpecRulers } from '../schemas/specs';
 
@@ -303,7 +328,74 @@ export function registerColumnAssist(context: ExtensionContext) {
 				updateRuler(e.textEditor);
 			}
 		}),
+
+		workspace.onDidChangeConfiguration(e => {
+			const positionChanged = e.affectsConfiguration(`vscode-rpgle.${Configuration.RULER_POSITION}`);
+
+			if (positionChanged || e.affectsConfiguration(`editor.fontFamily`) || e.affectsConfiguration(`editor.fontSize`)) {
+				alignCodeLensFont();
+			}
+
+			if (positionChanged) {
+				window.visibleTextEditors.forEach(editor => clearRulers(editor));
+
+				if (rulerEnabled) {
+					overlayRevision++;
+					updateRuler();
+				}
+			}
+		}),
+
+		languages.registerCodeLensProvider([{ language: `rpgle` }, { language: `rpg` }], {
+			onDidChangeCodeLenses: codeLensRulerChanged.event,
+			provideCodeLenses: document => {
+				if (!codeLensRuler || codeLensRuler.uri !== document.uri.toString() || codeLensRuler.line >= document.lineCount) {
+					return [];
+				}
+
+				// No command: the CodeLens is rendered as plain text. Spaces are made
+				// non-breaking so that they are not collapsed.
+				return [new CodeLens(new Range(codeLensRuler.line, 0, codeLensRuler.line, 0), {
+					title: codeLensRuler.text.replace(/ /g, `\u00A0`),
+					command: ``,
+				})];
+			}
+		}),
+
+		codeLensRulerChanged,
 	);
+
+	alignCodeLensFont();
+}
+
+const RULER_LANGUAGES = [`rpgle`, `rpg`];
+
+/**
+ * By default VS Code draws CodeLenses in a smaller, proportional font, so a ruler shown
+ * as a CodeLens would not line up with the source columns. When the ruler is shown as a
+ * CodeLens, the CodeLens font of the RPG languages is set (in the user settings, as
+ * `[rpgle]`/`[rpg]` overrides) to the editor font.
+ */
+async function alignCodeLensFont() {
+	if (getRulerPosition() !== `codeLens`) return;
+
+	try {
+		for (const languageId of RULER_LANGUAGES) {
+			const editorConfig = workspace.getConfiguration(`editor`, { languageId });
+			const fontFamily = editorConfig.get<string>(`fontFamily`);
+			const fontSize = editorConfig.get<number>(`fontSize`);
+
+			if (fontFamily && editorConfig.get<string>(`codeLensFontFamily`) !== fontFamily) {
+				await editorConfig.update(`codeLensFontFamily`, fontFamily, ConfigurationTarget.Global, true);
+			}
+
+			if (fontSize && editorConfig.get<number>(`codeLensFontSize`) !== fontSize) {
+				await editorConfig.update(`codeLensFontSize`, fontSize, ConfigurationTarget.Global, true);
+			}
+		}
+	} catch (e) {
+		window.showWarningMessage(`Could not set the CodeLens font for the fixed-format ruler: ${e instanceof Error ? e.message : e}`);
+	}
 }
 
 function moveFromPosition(direction: "left" | "right", editor = window.activeTextEditor) {
@@ -374,32 +466,55 @@ function updateRuler(editor = window.activeTextEditor) {
 
 					editor.setDecorations(notCurrentArea, decorations);
 
-					const repaintNonce = ((lineNumber + positionIndex + overlayRevision) % 2) === 0 ? `\u200B` : `\u200C`;
-					const fillText = `${`\u00A0`.repeat(240)}${repaintNonce}`;
-					const outlineText = `${positionsData.outline}${repaintNonce}`;
+					const rulerPosition = getRulerPosition();
 
-					editor.setDecorations(outlineBarFill, [{
-						range: new Range(lineNumber, 0, lineNumber, 0),
-						renderOptions: {
-							before: {
-								contentText: fillText,
-								color: new ThemeColor(`editor.background`),
-								backgroundColor: new ThemeColor(`editor.background`),
-								textDecoration: `none; position: absolute; top: -1.4em; z-index: 0; opacity: 1; white-space: pre; display: inline-block; line-height: 1.4em; pointer-events: none;`,
-							}
-						}
-					}]);
+					if (rulerPosition === `codeLens`) {
+						editor.setDecorations(outlineBarFill, []);
+						editor.setDecorations(outlineBar, []);
 
-					editor.setDecorations(outlineBar, [{
-						range: new Range(lineNumber, 0, lineNumber, 0),
-						renderOptions: {
-							after: {
-								contentText: outlineText,
-								color: new ThemeColor(`editorLineNumber.foreground`),
-								textDecoration: `none; position: absolute; top: -1.4em; z-index: 1; opacity: 1; white-space: pre; display: inline-block; line-height: 1.4em; pointer-events: none;`,
+						// The CodeLens starts at the first non-blank column of the line, so the ruler is cut to match
+						const indent = document.lineAt(lineNumber).firstNonWhitespaceCharacterIndex;
+						setCodeLensRuler({
+							uri: document.uri.toString(),
+							line: lineNumber,
+							text: positionsData.outline.substring(indent),
+						});
+					} else {
+						setCodeLensRuler(undefined);
+
+						// Drawn over the line above or below the cursor line. Below, the next line is painted
+						// after the current one, so the ruler needs a higher z-index to stay on top of it.
+						const placement = rulerPosition === `below`
+							? { top: `100%`, fillZIndex: 1, outlineZIndex: 2 }
+							: { top: `-1.4em`, fillZIndex: 0, outlineZIndex: 1 };
+
+						const repaintNonce = ((lineNumber + positionIndex + overlayRevision) % 2) === 0 ? `\u200B` : `\u200C`;
+						const fillText = `${`\u00A0`.repeat(240)}${repaintNonce}`;
+						const outlineText = `${positionsData.outline}${repaintNonce}`;
+
+						editor.setDecorations(outlineBarFill, [{
+							range: new Range(lineNumber, 0, lineNumber, 0),
+							renderOptions: {
+								before: {
+									contentText: fillText,
+									color: new ThemeColor(`editor.background`),
+									backgroundColor: new ThemeColor(`editor.background`),
+									textDecoration: `none; position: absolute; top: ${placement.top}; z-index: ${placement.fillZIndex}; opacity: 1; white-space: pre; display: inline-block; line-height: 1.4em; pointer-events: none;`,
+								}
 							}
-						}
-					}]);
+						}]);
+
+						editor.setDecorations(outlineBar, [{
+							range: new Range(lineNumber, 0, lineNumber, 0),
+							renderOptions: {
+								after: {
+									contentText: outlineText,
+									color: new ThemeColor(`editorLineNumber.foreground`),
+									textDecoration: `none; position: absolute; top: ${placement.top}; z-index: ${placement.outlineZIndex}; opacity: 1; white-space: pre; display: inline-block; line-height: 1.4em; pointer-events: none;`,
+								}
+							}
+						}]);
+					}
 
 					clear = false;
 				}
@@ -421,6 +536,10 @@ function clearRulers(editor = window.activeTextEditor) {
 		editor.setDecorations(notCurrentArea, []);
 		editor.setDecorations(outlineBarFill, []);
 		editor.setDecorations(outlineBar, []);
+	}
+
+	if (!editor || codeLensRuler?.uri === editor.document.uri.toString()) {
+		setCodeLensRuler(undefined);
 	}
 }
 
